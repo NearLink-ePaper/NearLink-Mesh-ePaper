@@ -260,6 +260,7 @@ static struct {
 #define FC_RTO_MIN_1HOP     600     /**< O8: 1跳 RTO 下限 (ms)。从 1000 降至 600，配合 7.5ms Turbo */
 #define FC_RTO_MIN_2HOP     1200    /**< O8: 2跳 RTO 下限 (ms)。从 2000 降至 1200 */
 #define FC_RTO_MIN_3HOP     2000    /**< O8: 3+跳 RTO 下限 (ms)。从 3000 降至 2000 */
+#define FC_RTO_MIN_MCAST    3000    /**< MCAST RTO 下限 (ms)。组播无 Turbo (50ms 间隔)，4 节点并行应答需更长时间 */
 #define FC_RTO_MAX          10000   /**< 自适应超时上限 (ms)。防止指数退避后 RTO 无限增长 */
 #define FC_SRTT_ALPHA_SHIFT  3      /**< SRTT 平滑因子 α = 1/8 (RFC 6298)。右移 3 位实现定点除法 */
 #define FC_RTTVAR_BETA_SHIFT 2      /**< RTTVAR 平滑因子 β = 1/4 (RFC 6298)。右移 2 位实现定点除法 */
@@ -1502,6 +1503,9 @@ void ble_gateway_img_tick(void)
                 /* F8: RTO = SRTT + 4 * RTTVAR，按跳数设定下限，避免过小导致假超时 */
                 int32_t rto = g_fc.srtt + 4 * g_fc.rttvar;
                 int32_t rto_min = (int32_t)fc_rto_min_for_hops(g_fc.transfer_hops);
+                if (g_img_cache.is_multicast && rto_min < FC_RTO_MIN_MCAST) {
+                    rto_min = FC_RTO_MIN_MCAST;
+                }
                 if (rto < rto_min) rto = rto_min;
                 if (rto > FC_RTO_MAX) rto = FC_RTO_MAX;
                 g_fc.chkpt_timeout = (uint16_t)rto;
@@ -1579,6 +1583,8 @@ void ble_gateway_img_tick(void)
              * 方案E: 超时意味着有节点掉队，标记 slow_detected 使后续段自动降级为多数派 */
             if (g_img_cache.is_multicast && g_fc.mcast_ack_count > 0 && !g_fc.ack_arrived) {
                 g_fc.mcast_slow_detected = 1;
+                g_fc.chkpt_retry = 1;  /* P0: 标记为重传，使 Karn 算法跳过此次 RTT 样本，
+                                        * 避免超时时长 (10s) 污染 SRTT → 后续 TO 全部钉在上限 */
                 osal_printk("%s FC MCAST CHKPT timeout: %d/%d responded, min_rx=%d → slow detected, quorum降级\r\n",
                             BLE_GW_LOG, g_fc.mcast_ack_count, g_fc.mcast_expected_acks,
                             g_fc.mcast_min_rx);
