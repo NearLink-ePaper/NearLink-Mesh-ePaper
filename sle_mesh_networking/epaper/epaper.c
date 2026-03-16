@@ -11,11 +11,11 @@ unsigned char EPD_Flag = 0;
 /// @brief 硬件复位
 void EPD_Reset(void) {
     uapi_gpio_set_val(CONFIG_EPD_RST_PIN, GPIO_LEVEL_HIGH);
-    osal_mdelay(200);
+    osal_msleep(200);  /* 用 msleep 让出 CPU，使 BLE/Mesh 线程可并行运行 */
     uapi_gpio_set_val(CONFIG_EPD_RST_PIN, GPIO_LEVEL_LOW);
-    osal_mdelay(2);
+    osal_msleep(2);
     uapi_gpio_set_val(CONFIG_EPD_RST_PIN, GPIO_LEVEL_HIGH);
-    osal_mdelay(200);
+    osal_msleep(200);
 }
 
 static void uapi_spi_master_write_byte(uint8_t byte) {
@@ -55,7 +55,7 @@ static void EPD_ReadBusy(void) {
     do {
         busy = uapi_gpio_get_val(CONFIG_EPD_BUSY_PIN);
         uapi_watchdog_kick();
-        osal_mdelay(1);
+        osal_msleep(1);  /* 用 msleep 让出 CPU，使 BLE/Mesh 线程可并行运行 */
         timeout--;
         if (timeout == 0) {
             printf("e-Paper busy TIMEOUT! Check BUSY pin (GPIO%d).\r\n",
@@ -63,7 +63,7 @@ static void EPD_ReadBusy(void) {
             break;
         }
     } while (!busy);
-    osal_mdelay(200);
+    osal_msleep(200);  /* 用 msleep 代替 mdelay，避免忙等阻塞其他线程 */
     printf("e-Paper busy release (remaining=%lu)\r\n", (unsigned long)timeout);
 }
 
@@ -101,7 +101,7 @@ void EPD_Init(void) {
     EPD_Flag = 0;
     EPD_Reset();
     EPD_ReadBusy();
-    osal_mdelay(30);
+    osal_msleep(30);  /* 用 msleep 让出 CPU */
 
     EPD_SendCommand(0xAA); /* CMDH */
     EPD_SendData(0x49);

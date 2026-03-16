@@ -242,9 +242,10 @@ extern uint16_t g_mesh_node_addr;
                                               * FC 需要高频 tick 充分利用 SLE TX 缓冲区。
                                               * 建议范围: 3 ~ 50ms */
 
-#define MESH_SERVER_INIT_DELAY_MS   2000     /* Mesh 主任务启动后等待 SLE Server 初始化完成的延迟 (ms)。
+#define MESH_SERVER_INIT_DELAY_MS   1000     /* Mesh 主任务启动后等待 SLE Server 初始化完成的延迟 (ms)。
                                               * 此延迟确保 SSAP 服务注册、广播启动等流程完成后
-                                              * 再开始 Client 扫描和 HELLO 广播。建议范围: 1000 ~ 5000ms */
+                                              * 再开始 Client 扫描和 HELLO 广播。建议范围: 500 ~ 2000ms */
+                                              /* 从 2000 降至 1000: SSAP 注册是同步调用，1s 已足够 */
 
 /* ============================================================
  *  P8-B: conn_id 冲突防护

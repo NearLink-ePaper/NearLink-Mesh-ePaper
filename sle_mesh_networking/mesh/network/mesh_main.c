@@ -744,14 +744,14 @@ static void *mesh_main_task(const char *arg)
     osal_printk("%s starting BLE gateway (parallel mode)...\r\n", MESH_LOG_TAG);
     ble_gateway_init();
     image_receiver_init();
-    osal_msleep(800);  /* 给 BLE 协议栈注册回调 + 启动广播的时间 */
+    osal_msleep(300);  /* 给 BLE 协议栈注册回调 + 启动广播的时间 (从 800 降至 300: 回调注册是同步的，300ms 足够) */
 
     /* ---- 3. 启动 Client 角色 ---- */
     g_node_state = MESH_NODE_STATE_CLIENT_SETUP;
     osal_printk("%s starting Client role...\r\n", MESH_LOG_TAG);
 
     sle_uart_client_init(mesh_notification_cbk, mesh_indication_cbk);
-    osal_msleep(1000);
+    osal_msleep(500);  /* 从 1000 降至 500: Client 初始化是同步调用，500ms 已足够 */
 
     /* P11: CLIENT 就绪后才启动 SLE 广播 — 此时 SERVER 和 CLIENT 均已初始化 */
     osal_printk("%s P11: CLIENT ready, starting SLE announce now\r\n", MESH_LOG_TAG);

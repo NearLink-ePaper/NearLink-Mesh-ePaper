@@ -94,13 +94,14 @@ static void *epaper_init_task(const char *arg) {
     app_spi_init_pin();
     app_spi_master_init_config();
 
-    osal_mdelay(200);
+    osal_msleep(200);  /* 用 msleep 让出 CPU，使 BLE/Mesh 线程可并行运行 */
 
     Sample_Enter();
 
-    /* 首次上电：白屏 */
+    /* 首次上电：仅初始化+休眠，跳过清屏以加速启动
+     * 清屏(EPD_Clear)在 7.3" 屏上需 15-30 秒，严重延迟 BLE 可用时间。
+     * 后续收到图片时会执行 EPD_Init + 显示，届时自动刷新整屏。 */
     EPD_Init();
-    EPD_Clear();
     EPD_sleep();
 
     /* 循环等待 mesh 图像触发信号 */
