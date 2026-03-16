@@ -116,13 +116,13 @@ typedef struct __attribute__((packed)) {
  * @details 当节点检测到与某邻居的链路断开时，将所有经由该邻居转发的路由
  *          收集到 RERR 中广播通知，收到的节点检查本地路由表并按需继续传播。
  *
- * @note dests 数组最大容量由 MESH_AODV_RERR_MAX_DEST 决定（默认 8），
+ * @note dests 数组最大容量由 MESH_AODV_RERR_MAX_DEST 决定（默认 16），
  *       如果网络规模较大且路由表条目较多，可适当增大该值。
  *       dest_count 字段表示 dests 数组中有效条目数量。
  */
 typedef struct __attribute__((packed)) {
     uint8_t          dest_count; /**< 不可达目标数量，取值范围 [0, MESH_AODV_RERR_MAX_DEST] */
-    mesh_rerr_dest_t dests[8];   /**< 不可达目标数组，最大 MESH_AODV_RERR_MAX_DEST 个条目 */
+    mesh_rerr_dest_t dests[MESH_AODV_RERR_MAX_DEST]; /**< 不可达目标数组 */
 } mesh_rerr_payload_t;
 
 /* ============================================================

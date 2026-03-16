@@ -122,9 +122,9 @@ extern void mesh_transport_set_turbo_mode(bool enable); /**< 设置 Turbo 模式
  *  各节点响应 TOPO_RESP 报告其邻居列表。网关汇总后通过 BLE Notify 上报给 APP。
  *  超时时间可根据网络规模调整：节点越多、跳数越深，超时应越长。
  * ===================================================================== */
-#define TOPO_COLLECT_TIMEOUT_MS   5000   /**< F17: 拓扑收集超时时间 (ms)。
-                                             增大到 5000ms，支持 32 节点多跳网络的拓扑响应收集 */
-#define TOPO_MAX_NODES            32     /**< 最大可记录的拓扑节点数。支持 32 节点组网 */
+#define TOPO_COLLECT_TIMEOUT_MS   8000   /**< 拓扑收集超时时间 (ms)。
+                                             增大到 8000ms，支持 64 节点多跳网络的拓扑响应收集 */
+#define TOPO_MAX_NODES            64     /**< 最大可记录的拓扑节点数。支持 64 节点组网 */
 #define TOPO_MAGIC                0xFE   /**< 拓扑广播帧的魔术字节，用于区分拓扑命令与普通数据 */
 #define TOPO_REQ_CMD              0x01   /**< 拓扑请求命令码 */
 #define TOPO_RESP_CMD             0x02   /**< 拓扑响应命令码 */
@@ -691,7 +691,7 @@ static void topo_collect_add(uint16_t addr, uint8_t hop)
 static void topo_collect_send_result(void)
 {
     uint16_t self_addr = mesh_get_my_addr();
-    uint8_t frame[200];
+    uint8_t frame[256];  /* 64 nodes × 3B + 5B header = 197B, 留余量 */
     frame[0] = 0xAA;
     frame[1] = 0x83;
     frame[2] = (self_addr >> 8) & 0xFF;
@@ -727,9 +727,9 @@ static void gw_handle_topology_query(void)
     uint16_t nbr_addrs[16];
     uint8_t nbr_count = mesh_transport_get_all_neighbor_addrs(nbr_addrs, 16);
     for (uint8_t i = 0; i < nbr_count; i++) topo_collect_add(nbr_addrs[i], 1);
-    uint16_t rt_addrs[64];
-    uint8_t  rt_hops[64];
-    uint8_t  rt_count = mesh_route_get_all_destinations(rt_addrs, rt_hops, 64);
+    uint16_t rt_addrs[128];
+    uint8_t  rt_hops[128];
+    uint8_t  rt_count = mesh_route_get_all_destinations(rt_addrs, rt_hops, 128);
     for (uint8_t i = 0; i < rt_count; i++) topo_collect_add(rt_addrs[i], rt_hops[i]);
 
     /* F17: TOPO_REQ 中携带网关地址，允许远端节点单播回复。

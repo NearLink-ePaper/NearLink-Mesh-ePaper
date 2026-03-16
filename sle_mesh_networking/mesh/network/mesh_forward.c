@@ -61,9 +61,9 @@ typedef struct {
 /** @brief 去重缓存数组，容量由 MESH_DEDUP_CACHE_SIZE 宏定义 */
 static mesh_dedup_entry_t g_dedup_cache[MESH_DEDUP_CACHE_SIZE];
 /** @brief 环形缓冲区写入头指针，指向下一个将被覆盖的位置 */
-static uint8_t g_dedup_head = 0;
+static uint16_t g_dedup_head = 0;
 /** @brief 环形缓冲区当前有效条目数（最大不超过 MESH_DEDUP_CACHE_SIZE） */
-static uint8_t g_dedup_count = 0;
+static uint16_t g_dedup_count = 0;
 
 /* ============================================================
  *  本节点序列号
@@ -196,8 +196,8 @@ static bool dedup_check_and_add(uint16_t src_addr, uint16_t seq_num)
     uint32_t msg_id = ((uint32_t)src_addr << 16) | seq_num;
 
     /* 从最新条目向最旧条目遍历，查找是否存在相同 msg_id */
-    for (uint8_t i = 0; i < g_dedup_count && i < MESH_DEDUP_CACHE_SIZE; i++) {
-        uint8_t idx = (g_dedup_head + MESH_DEDUP_CACHE_SIZE - 1 - i) % MESH_DEDUP_CACHE_SIZE;
+    for (uint16_t i = 0; i < g_dedup_count && i < MESH_DEDUP_CACHE_SIZE; i++) {
+        uint16_t idx = (g_dedup_head + MESH_DEDUP_CACHE_SIZE - 1 - i) % MESH_DEDUP_CACHE_SIZE;
         if (g_dedup_cache[idx].msg_id == msg_id) {
             return true;  /* 找到重复，返回 true 指示丢弃 */
         }
