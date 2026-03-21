@@ -1,7 +1,7 @@
 ﻿<p align="center">
   <img src="https://img.shields.io/badge/Platform-BearPi--Pico%20H3863-blue?style=for-the-badge&logo=hisilicon" alt="Platform"/>
   <img src="https://img.shields.io/badge/Protocol-SparkLink%20SLE-00b96b?style=for-the-badge" alt="Protocol"/>
-  <img src="https://img.shields.io/badge/Routing-AODV%20Mesh-orange?style=for-the-badge" alt="Routing"/>
+  <img src="https://img.shields.io/badge/Routing-DV%20Mesh-orange?style=for-the-badge" alt="Routing"/>
   <img src="https://img.shields.io/badge/License-Apache%202.0-lightgrey?style=for-the-badge" alt="License"/>
   <img src="https://img.shields.io/badge/Language-C%20%7C%20Kotlin-yellowgreen?style=for-the-badge" alt="Language"/>
   <img src="https://img.shields.io/badge/OS-LiteOS-red?style=for-the-badge" alt="OS"/>
@@ -21,6 +21,7 @@
   <a href="#-系统架构">架构</a> •
   <a href="#-核心特性">特性</a> •
   <a href="#-核心创新点">创新点</a> •
+  <a href="#-与主流-mesh-网络技术对比">Mesh 对比</a> •
   <a href="#-配置指南">配置</a> •
   <a href="#-技术文档">文档</a> •
   <a href="#-性能数据">性能</a> •
@@ -41,17 +42,22 @@
 
 **SLE Mesh** is the **first open-source multi-hop Mesh networking stack** built on top of HiSilicon H3863's SparkLink (NearLink) SLE radio. The project implements a complete four-layer self-designed protocol stack (Transport → Routing → Protocol → Application) that enables phones or PCs to send images over BLE or WiFi to a gateway node, which then routes them via a self-organizing SLE Mesh to one or more 7.3-inch 6-color e-ink displays.
 
+**Key highlights:**
+- **Proactive DV (Distance Vector) routing** with HELLO-based 2-hop learning and poison reverse — zero route discovery delay
+
 **Key Features:**
-- **AODV routing** with 2-hop proactive learning and RERR fast convergence
-- **AIMD congestion control** with hop-count adaptive parameters
-- **Window-based bulk transfer** (max window 60) with bitmap-based selective retransmission
+- **Proactive DV routing** with HELLO-based 2-hop learning, poison reverse, and fast link-break convergence
+- **Tree-topology auto-formation** with GW_CLAIM protocol and layer-cascade activation
+- **AIMD congestion control** with hop-count adaptive parameters and slow-start (ssthresh)
+- **Window-based bulk transfer** (max window 80) with bitmap-based selective retransmission
 - **Turbo mode** — dynamic SLE connection interval adjustment (50ms → 10ms)
 - **Multicast v3** — simultaneous delivery to up to 16 nodes with per-node bitmap repair
+- **Pull-based neighbor repair (v4)** — receivers request missing packets from nearby nodes
 - **Triple image codecs** — RAW 1bpp, RLE compression (50–80% reduction), JPEG with Floyd-Steinberg 6-color dithering
 - **WiFi SoftAP + TCP Socket** — PC-side high-throughput image injection
 - **Network self-healing** — partition detection, zombie cleanup, conn_id conflict mitigation
 - **Zero-config deployment** — all nodes run identical firmware, roles auto-negotiated at runtime
-- **Companion Android App** — [MeshGateway App](https://github.com/time2024/MeshGatewayAPP) with Kotlin/Compose, interactive crop, 6-color preview, multicast UI, and topology visualization
+- **Companion Android/Qt App** — [MeshGateway App](https://github.com/time2024/MeshGatewayAPP) with interactive crop, 6-color preview, multicast UI, and topology visualization
 
 </details>
 
@@ -60,7 +66,7 @@
 | 痛点 | 本项目的解决方案 |
 |------|---------------|
 | **星闪 (NearLink) 无开源 Mesh 实现** | 从零自研完整四层 Mesh 协议栈，填补星闪生态的 Mesh 组网空白 |
-| **官方 SDK 仅支持点对点通信** | 实现多跳路由（AODV）、拓扑自发现、组播广播等完整组网能力 |
+| **官方 SDK 仅支持点对点通信** | 实现多跳路由（主动式距离向量 DV）、树形拓扑自构建、组播广播等完整组网能力 |
 | **嵌入式资源受限** | 在 ~143KB 堆内存中实现流式 JPEG 解码 + Mesh 协议栈 + 96KB 图传缓冲 |
 | **无线图传可靠性差** | 自研 AIMD 流控 + CHECKPOINT 机制 + 位图精确补包，保证 100% 传输完整性 |
 | **多屏同步难以实现** | 组播 v3 协议支持一次广播最多 16 节点同步接收，位图独立补包 |
@@ -71,7 +77,7 @@
 |------|------|
 | 🎓 在校学生 / 大创项目 | 完整的嵌入式 + 无线协议栈 + 图像处理全链路工程实践 |
 | 📡 星闪/NearLink 开发者 | 目前唯一开源的 SLE Mesh 协议栈参考实现 |
-| 🔧 嵌入式 Mesh 研究者 | AODV 路由 + AIMD 流控 + 网络自愈 + 多角色管理完整实现 |
+| 🔧 嵌入式 Mesh 研究者 | DV 路由 + 树形拓扑 + AIMD 流控 + 网络自愈 + 多角色管理完整实现 |
 | 📱 BLE/IoT 应用开发者 | BLE+WiFi 双入口网关设计模式 + Kotlin/Compose 配套 App |
 | 🖥️ 电子墨水屏开发者 | 7.3 寸六色 ePaper 驱动 + 流式 JPEG 解码 + Floyd-Steinberg 抖动 |
 
@@ -85,12 +91,12 @@
 
 **🔗 Mesh 自组网协议栈**
 - 上电自动扫描、建连、组网，**零配置部署**——所有节点烧同一固件
-- 自研简化 AODV 按需路由，支持星形、线性、树形、混合等**任意拓扑**
-- HELLO 心跳 + **2-hop 主动路由学习**，TTL=10 支持多跳大网络
-- RERR 快速故障收敛，**三维僵尸检测**（RX 超时 + 发送失败 + 单向检测）
-- 128 条帧去重缓存 + 广播限速 (20帧/s) 防洪泛风暴
-- RREQ/RREP/RERR 路由控制帧，64 条路由表 + 32 条 RREQ 去重缓存
-- **EFUSE Die-ID 自动地址分配**，免烧录地址，支持 65,533 节点地址空间
+- 自研**主动式距离向量 (DV) 路由**，支持星形、线性、树形、混合等**任意拓扑**
+- HELLO 心跳 + **2-hop 主动路由学习** + **毒性逆转 (Poison Reverse)** 防环路，TTL=15 支持深层网络
+- **树形拓扑自构建**：GW_CLAIM 协议 (0xFC) + 层级级联激活
+- **三维僵尸检测**（RX 超时 + 发送失败 + 单向检测）+ 链路断裂快速收敛
+- 256 条帧去重缓存 + 广播限速 (20帧/s) 防洪泛风暴
+- 128 条路由表 + **EFUSE Die-ID 自动地址分配**，免烧录地址，支持 65,533 节点地址空间
 
 </td>
 <td width="50%">
@@ -101,6 +107,7 @@
 - **WiFi SoftAP** 热点 + TCP Socket (8080 端口)，PC 端高速注入图片数据
 - 广播名 `sle_mesh_XXXX` 自动地址解析，兼容自动/手动寻址
 - BLE + WiFi 互斥保护，同一时刻仅一个上行通道活跃
+- **CLIENT_ONLY 模式**：网关节点可禁用 Server 角色，仅作为 Client 连接子节点
 
 </td>
 </tr>
@@ -108,11 +115,12 @@
 <td width="50%">
 
 **🖼️ 可靠图片传输引擎**
-- **FAST 模式**：窗口化批量发送（AIMD 拥塞控制，窗口最大 60）
+- **FAST 模式**：窗口化批量发送（AIMD 拥塞控制 + 慢启动，窗口最大 80）
 - **ACK 模式**：逐包确认，适用于高丢包弱信号环境
 - **组播 v3**：一次广播最多 **16** 节点同步接收，独立位图补包
-- CHECKPOINT 分段检查点 + **30 字节位图精确重传**（覆盖 240 包）
-- **跳数自适应**：1/2/3-hop 分别使用差异化流控参数
+- **邻居拉取补包 (v4)**：接收端可向邻居节点请求缺失包，减少回源重传
+- CHECKPOINT 分段检查点 + 位图精确重传（覆盖 200 包）
+- **跳数自适应**：1/2/3/5-hop 分别使用差异化流控参数
 - ACK 代理 v2.2：网关本地缓存 → 手机先回 ACK → FC 引擎异步注入 Mesh
 - 96KB 接收缓冲区，最多 200 包 @480B 载荷，支持大图传输
 
@@ -133,12 +141,14 @@
 <td width="50%">
 
 **💪 健壮性与自愈设计**
-- **23 项生产环境补丁** (P1–P23) + **13 项性能优化** (O1–O13)
+- **11 项生产环境补丁** (P1–P22c) + **多项性能优化** (O1–O13)
 - **Turbo 模式**：传输期间动态压缩 SLE 连接间隔 (50ms → 10ms)
-- **P8 conn_id 冲突防护**：退避+冷却+上限三重策略
+- **P8 conn_id 冲突防护**：退避+冷却+上限三重策略（4 次失败后 30min 冷却）
 - **P22 网络分裂自愈**：双向连接消除 + 孤立节点槽位释放 + 环路检测
 - **P3 Fallback 组网**：孤立节点放宽地址限制加速入网
+- **P10 Server 单向检测**：20s 无数据自动释放连接
 - F19 Turbo 帧乱序防护 + F30 帧级旧消息过滤
+- **网络稳定性检测**：FC 启动前自动预检（5s 窗口内 <3 路由失效才允许传输）
 
 </td>
 <td width="50%">
@@ -146,7 +156,7 @@
 **📊 全网拓扑可视化**
 - 手机/PC 一键发起拓扑查询 (0xFE 0x01)
 - 广播请求 + 各节点单播回复邻居列表
-- 网关在 5s 收集窗口内汇总响应，最多 32 节点
+- 网关在 10s 收集窗口内汇总响应，最多 64 节点（O11 自动重试）
 - 完整拓扑数据通过 BLE Notify / WiFi Socket 返回上位机
 - 配套 **[MeshGateway App](https://github.com/time2024/MeshGatewayAPP)**：
   - 网关/节点网格卡片 + 跳数距离标签
@@ -173,8 +183,8 @@
 | 层次 | 实现模块 | 核心能力 |
 |------|---------|---------|
 | **传输层** | `mesh_transport.c` | 连接池管理 (5×)、Server/Client 双角色、CRC16-CCITT 校验、Turbo 动态连接间隔 |
-| **路由层** | `mesh_route.c` | 简化 AODV (RREQ/RREP/RERR)、序列号防环、2-hop 主动学习、路由生命周期管理 |
-| **协议层** | `mesh_forward.c` | 单播/广播/组播三种转发模式、128 条帧去重缓存、广播限速防风暴、8 条待发送队列 |
+| **路由层** | `mesh_route.c` | 主动式距离向量 (DV) 路由、HELLO-DV 2-hop 学习、毒性逆转防环、路由超时自动清理 |
+| **协议层** | `mesh_forward.c` | 单播/广播/组播三种转发模式、256 条帧去重缓存、广播限速防风暴 |
 | **应用层** | `ble_gateway.c` / `image_receiver.c` | AIMD 图传流控引擎、CHECKPOINT 机制、组播 v3、拓扑收集 |
 
 **创新性**：填补了星闪生态 Mesh 自组网的空白，是目前唯一开源的 SLE Mesh 协议栈实现。
@@ -183,19 +193,21 @@
 
 **问题**：SLE 无线链路带宽有限且不稳定，多跳传输丢包率随跳数显著增加，固定参数无法兼顾吞吐量与可靠性。
 
-**方案**：借鉴 TCP 拥塞控制思想，设计了 **AIMD (Additive Increase / Multiplicative Decrease)** 窗口流控算法，并创新性地引入**跳数自适应参数**：
+**方案**：借鉴 TCP 拥塞控制思想，设计了 **AIMD (Additive Increase / Multiplicative Decrease)** 窗口流控算法，并创新性地引入**慢启动阈值 (ssthresh)** 和**跳数自适应参数**：
 
 ```
 每个 CHECKPOINT 周期:
-  无丢包 → W = min(W + W/4, 60)    // 加性增长
-  有丢包 → W = max(W / 2, 5)       // 乘性衰减 + 位图精确补包
+  无丢包 → W = min(W + W/4, 80)    // 加性增长
+  有丢包 → W = max(W / 2, 8)       // 乘性衰减 + 位图精确补包
+慢启动: W < ssthresh 时指数增长，超过后线性增长
 ```
 
-| 跳数 | 初始窗口 | 包间延迟 | 超时 | 起始延迟 |
+| 跳数 | 初始窗口 | 包间延迟 | RTO | ssthresh |
 |:----:|:-------:|:-------:|:----:|:-------:|
-| 1-hop | 20 | 8ms | 2500ms | 300ms |
-| 2-hop | 15 | 10ms | 5000ms | 500ms |
-| 3-hop | 10 | 15ms | 8000ms | 800ms |
+| 1-hop | 20 | 5ms | 600ms | 50 |
+| 2-hop | 15 | 7ms | 1200ms | 30 |
+| 3-hop | 12 | 10ms | 2000ms | 30 |
+| 5+-hop | 8 | 15ms | 3500ms | 20 |
 
 **创新性**：将经典互联网拥塞控制理论首次应用于星闪 Mesh 无线图传场景，结合跳数维度的自适应参数调整，在吞吐量和可靠性之间取得最优平衡。
 
@@ -229,7 +241,7 @@
 | 机制 | 检测方式 | 恢复策略 |
 |------|---------|---------|
 | **三维僵尸检测** (P6+P7) | RX 超时 30s / 连续发送失败 ≥10 次 / 单向通信检测 | 自动断开释放连接槽位 |
-| **conn_id 冲突防护** (P8) | 冲突计数 + 退避乘数 ×4 | 连续冲突 3 次放弃 + 30 分钟冷却重试 |
+| **conn_id 冲突防护** (P8) | 冲突计数 + 退避乘数 ×4 | 连续冲突 4 次放弃 + 30 分钟冷却重试 |
 | **网络分裂自愈** (P22) | 双向连接检测 / 孤立节点 60s / 环路检测 | 消除冗余连接释放 Server 槽位 |
 | **Fallback 组网** (P3) | 邻居不足 <2 持续 30s | 放宽地址大小限制允许反向连接 |
 | **分区桥接** (P22+P3) | 邻居 <3 持续 2 分钟 | 主动尝试跨分区建立桥接连接 |
@@ -252,6 +264,24 @@
 ```
 
 **创新性**：在单芯片上实现 BLE 5.0 + SLE 2M + WiFi SoftAP 三射频共存，手机通过 BLE 便携操控，PC 通过 WiFi 高速批量传输，两种入口共享 Mesh 网络和流控引擎。
+
+### 创新六：树形拓扑自构建与层级级联激活
+
+**问题**：Mesh 网络中多节点同时连接导致拓扑混乱，网关无法有效控制拓扑结构，广播风暴和网络环路难以避免。
+
+**方案**：设计了 **GW_CLAIM 协议 (0xFC)** + **层级级联激活**机制：
+
+```
+网关手机连接后:
+  1. 广播 GW_CLAIM 声明自身为网关 (0xFC)
+  2. 网关 SERVER 槽位 2s 后释放（CLIENT_ONLY 模式）
+  3. 子节点收到 GW_CLAIM 后锁定拓扑 (7s)
+  4. 层级级联激活: L1=15s, L2=30s, L3=45s ...
+     → 各层节点按延迟依次开启 Client 连接
+  5. 最终形成以网关为根的树形拓扑
+```
+
+**创新性**：在分布式自组网的基础上，通过层级级联激活和网关声明协议，实现了确定性的树形拓扑构建，避免了传统 Mesh 网络中广播风暴和环路问题。
 
 ---
 
@@ -286,16 +316,16 @@
 │  │  探测/发现 · TOPO 命令 · 本地显示/Mesh转发 双模式                       │  │
 │  ├────────────────────────────────────────────────────────────────────────┤  │
 │  │  🖼️ FC Engine: AIMD 流控引擎                                          │  │
-│  │  FAST/ACK/MCAST 三模式 · 窗口控制 (W=5~60) · CHECKPOINT 机制          │  │
-│  │  跳数自适应参数 · 位图精确补包 · Turbo 连接间隔调整                      │  │
+│  │  FAST/ACK/MCAST 三模式 · 窗口控制 (W=8~80) · CHECKPOINT 机制          │  │
+│  │  跳数自适应参数 · 慢启动 (ssthresh) · 位图精确补包 · Turbo         │  │
 │  ├────────────────────────────────────────────────────────────────────────┤  │
 │  │  📦 Mesh Protocol: mesh_forward.{h,c}                                 │  │
-│  │  消息类型分发 · Unicast/Broadcast/Multicast · 128 条帧去重缓存         │  │
-│  │  广播限速 (20帧/s@1000ms) · 8 条待发送队列 · MCAST 目标管理            │  │
+│  │  消息类型分发 · Unicast/Broadcast/Multicast · 256 条帧去重缓存         │  │
+│  │  广播限速 (20帧/s@1000ms) · MCAST 目标管理                            │  │
 │  ├────────────────────────────────────────────────────────────────────────┤  │
-│  │  🗺️ Mesh Route: mesh_route.{h,c} (AODV)                              │  │
-│  │  64 条路由表 · RREQ/RREP/RERR · 2-hop 路由学习 · 序列号防环           │  │
-│  │  32 条 RREQ 去重 · 8 并发路由发现 · 路由超时清理 · RERR 16 目标       │  │
+│  │  🗺️ Mesh Route: mesh_route.{h,c} (DV)                               │  │
+│  │  128 条路由表 · HELLO-DV 2-hop 路由学习 · 毒性逆转防环               │  │
+│  │  DV 摘要广播 · 链路断裂快速收敛 · 路由超时自动清理                    │  │
 │  ├────────────────────────────────────────────────────────────────────────┤  │
 │  │  🔗 Mesh Transport: mesh_transport.{h,c}                              │  │
 │  │  连接池 (5×) · Server/Client 双角色 · CRC16 校验 · Turbo 模式         │  │
@@ -309,7 +339,7 @@
 ┌───────────────────────┐       ┌───────────────────────────────────────────┐
 │    Relay Node(s)      │       │         Receiver Node                     │
 │   (纯中继转发)         │──SLE──│  🖼️ image_receiver.c                     │
-│   AODV 路由中继       │       │     位图跟踪 · 5轮补包 · CRC16 校验      │
+│   DV 路由中继         │       │     位图跟踪 · 5轮补包 · CRC16 校验      │
 │   Turbo 动态间隔      │       │  📐 image_rle.c                          │
 │   僵尸检测 + 自愈     │       │     流式 RLE 解码 · 跨包续接              │
 │                       │       │  📷 jpeg_decoder.c + tjpgd.c             │
@@ -326,11 +356,11 @@
 │ 应用层  │ BLE 命令协议 (0x01~0x0A) │ WiFi Socket 协议 │ 拓扑查询 (0xFE)    │
 │         │ 图片流控 FC (FAST/ACK/MCAST) │ 组播目标管理 │ ACK 代理            │
 ├─────────┼────────────────────────────────────────────────────────────────────┤
-│ 协议层  │ 消息类型分发 │ 单播/广播/组播 │ 128 条去重 │ 广播限速 20帧/s     │
-│         │ 待发送队列(8) │ TTL 衰减 │ CRC16 校验 │ 帧头 16B + Payload 504B│
+│ 协议层  │ 消息类型分发 │ 单播/广播/组播 │ 256 条去重 │ 广播限速 20帧/s     │
+│         │ TTL 衰减 │ CRC16 校验 │ 帧头 16B + Payload 504B                │
 ├─────────┼────────────────────────────────────────────────────────────────────┤
-│ 路由层  │ AODV: RREQ → RREP → RERR │ 64 条路由表 │ 序列号新鲜度         │
-│         │ HELLO 2-hop 学习 │ 路由生命周期  │ 8 并发路由发现                │
+│ 路由层  │ DV 主动式路由: HELLO-DV 广播 │ 128 条路由表 │ 毒性逆转防环       │
+│         │ 2-hop 路由学习 │ 路由超时 (4×HELLO)  │ 链路断裂快速收敛          │
 ├─────────┼────────────────────────────────────────────────────────────────────┤
 │ 传输层  │ 连接池 (5×) │ Server/Client 双角色 │ Turbo 10ms │ 僵尸检测       │
 │         │ conn_id 冲突防护 │ 网络分裂自愈 │ Fallback 组网                   │
@@ -366,13 +396,13 @@
 | 数量 | 硬件 | 角色 | 说明 |
 |:---:|------|------|------|
 | 1块 | BearPi-Pico H3863 | **Gateway** | BLE + WiFi + SLE 三射频网关，连接手机/PC 和 Mesh 网络 |
-| 0~N 块 | BearPi-Pico H3863 | **Relay** | 纯中继转发，自动参与 AODV 路由，扩展网络覆盖范围 |
+| 0~N 块 | BearPi-Pico H3863 | **Relay** | 纯中继转发，自动参与 DV 路由，扩展网络覆盖范围 |
 | 1~M 块 | BearPi-Pico H3863 + 7.3" ePaper | **Receiver** | 接收图片 + 墨水屏显示（支持 1bpp/RLE/JPEG 三种编码） |
 
 > **最小配置**：2 块板（1 Gateway + 1 Receiver）即可体验端到端图传  
 > **推荐配置**：3~4 块板体验多跳 Mesh 的路由自发现能力  
 > **组播演示**：6+ 块板可体验一键组播同步到多块屏幕  
-> **压力测试**：理论支持 32+ 节点（路由表 64 条，地址空间 65,533）
+> **压力测试**：理论支持 32+ 节点（路由表 128 条，地址空间 65,533）
 
 ### 环境搭建
 
@@ -461,11 +491,11 @@ python build.py ws63-liteos-app
 | `MESH_NODE_ADDR` | `0` (自动) | 节点 16-bit 地址，自动模式从 EFUSE Die-ID 推导 | 手动模式设 0x0001~0xFFFD |
 | `MESH_MAX_SERVER_CONN` | `1` | Server 入向连接数 | ⚠️ 芯片硬限制，勿改 |
 | `MESH_MAX_CLIENT_CONN` | `4` | Client 出向连接数 | ⚠️ 芯片硬限制，勿改 |
-| `MESH_DEFAULT_TTL` | `10` | 帧生存跳数 | 网络直径 > 10 时增大 |
+| `MESH_DEFAULT_TTL` | `15` | 帧生存跳数 | 网络直径 > 15 时增大 |
 | `MESH_MCAST_MAX_TARGETS` | `16` | 单次组播最大目标数 | 受 Mesh 帧空间限制 |
 | `MESH_CONNECT_FILTER_ADDR` | `0x0000` | 连接白名单（调试用） | 生产环境保持 0x0000 |
-| `MESH_DEDUP_CACHE_SIZE` | `128` | 帧去重缓存条目数 | 大网络需更大缓存 |
-| `MESH_ROUTE_TABLE_SIZE` | `64` | 路由表最大条目数 | ≥ 网络节点总数 |
+| `MESH_DEDUP_CACHE_SIZE` | `256` | 帧去重缓存条目数 | 大网络需更大缓存 |
+| `MESH_ROUTE_TABLE_SIZE` | `128` | 路由表最大条目数 | ≥ 网络节点总数 |
 
 ### 定时器参数
 
@@ -479,25 +509,23 @@ python build.py ws63-liteos-app
 | `MESH_FC_TICK_MS` | `5ms` | FC 活跃时主循环间隔 | 3 ~ 50ms |
 | `MESH_MAIN_LOOP_INTERVAL_MS` | `100ms` | 空闲时主循环间隔 | 50 ~ 500ms |
 
-### AODV 路由协议参数
+### DV 路由协议参数
 
 | 参数 | 默认值 | 说明 | 调优建议 |
 |------|:------:|------|----------|
-| `MESH_AODV_RREQ_RETRIES` | `3` | RREQ 最大重试次数 | 2 ~ 5 |
-| `MESH_AODV_RREQ_TIMEOUT_MS` | `4000ms` | 单次 RREQ 等待超时 | ≥4000ms，多跳适当增大 |
-| `MESH_AODV_ROUTE_LIFETIME_MS` | `60000ms` | 路由条目生命周期 | 30000 ~ 120000ms |
-| `MESH_AODV_ACTIVE_TIMEOUT_MS` | `10000ms` | 活跃路由续命时间 | 5000 ~ 30000ms |
-| `MESH_AODV_RREQ_CACHE_SIZE` | `32` | RREQ 去重缓存 | 8 ~ 32 |
-| `MESH_AODV_RREQ_WAIT_SIZE` | `8` | 并发路由发现上限 | 2 ~ 8 |
-| `MESH_AODV_RERR_MAX_DEST` | `16` | 单个 RERR 最多目标数 | 4 ~ 16 |
+| `MESH_DV_ROUTE_EXPIRE_MULT` | `4` | 路由超时倍数 (4×HELLO = 20s) | 3 ~ 6，大网络可增大 |
+| `MESH_HELLO_INTERVAL_MS` | `5000ms` | HELLO-DV 广播间隔 | 3000 ~ 30000ms |
+| `MESH_ROUTE_TABLE_SIZE` | `128` | 路由表最大条目数 | ≥ 网络节点总数 |
 
 ### 跳数自适应流控参数
 
-| 跳数 | 初始窗口 (W) | 包间延迟 (D) | 超时 (TO) | 起始延迟 |
+| 跳数 | 初始窗口 (W) | 包间延迟 (D) | RTO 下限 | ssthresh |
 |:----:|:-----------:|:-----------:|:---------:|:--------:|
-| 1-hop | 20 | 8ms | 2500ms | 300ms |
-| 2-hop | 15 | 10ms | 5000ms | 500ms |
-| 3-hop | 10 | 15ms | 8000ms | 800ms |
+| 1-hop | 20 | 5ms | 600ms | 50 |
+| 2-hop | 15 | 7ms | 1200ms | 30 |
+| 3-hop | 12 | 10ms | 2000ms | 30 |
+| 5+-hop | 8 | 15ms | 3500ms | 20 |
+| 组播 | W=20 | - | 5000ms | - |
 
 ### SLE 射频参数
 
@@ -521,12 +549,12 @@ python build.py ws63-liteos-app
 
 ### 推荐配置方案
 
-| 场景 | HELLO | RREQ 超时 | 路由超时 | Turbo | 说明 |
+| 场景 | HELLO | DV 超时倍数 | 路由超时 | Turbo | 说明 |
 |------|:-----:|:--------:|:-------:|:-----:|------|
-| **小网络** (≤8 节点) | 3s | 2s | 60s | ✅ | 快速收敛，低延迟 |
-| **大网络** (32 节点) | 10s | 6s | 150s | ✅ | 减少广播风暴 |
-| **低功耗** | 30s | 4s | 180s | ❌ | 最小化射频活动 |
-| **图传优先** | 5s | 4s | 90s | ✅ | 默认配置，平衡性能 |
+| **小网络** (≤8 节点) | 3s | 4× (12s) | 60s | ✅ | 快速收敛，低延迟 |
+| **大网络** (32 节点) | 10s | 4× (40s) | 150s | ✅ | 减少广播风暴 |
+| **低功耗** | 30s | 6× (180s) | 180s | ❌ | 最小化射频活动 |
+| **图传优先** | 5s | 4× (20s) | 90s | ✅ | 默认配置，平衡性能 |
 
 ---
 
@@ -564,11 +592,8 @@ python build.py ws63-liteos-app
 | Type | 名称 | 方向 | 说明 |
 |:----:|------|------|------|
 | `0x01` | UNICAST | 单播 | 应用层有效载荷，逐跳路由转发 |
-| `0x02` | BROADCAST | 广播 | 全网洪泛，128 条去重缓存防环路 |
-| `0x10` | RREQ | 广播 | AODV 路由请求（洪泛寻找目标） |
-| `0x11` | RREP | 单播 | AODV 路由应答（沿反向路径回源） |
-| `0x12` | RERR | 广播 | 路由错误（链路断裂通知，最多 16 目标） |
-| `0x20` | HELLO | 广播 | 心跳 + 邻居列表（最多 20 邻居，2-hop 路由学习） |
+| `0x02` | BROADCAST | 广播 | 全网洪泛，256 条去重缓存防环路 |
+| `0x20` | HELLO-DV | 广播 | 心跳 + DV 路由摘要（邻居列表 + 距离向量，毒性逆转） |
 
 **图传协议命令字 (image_receiver.h)**
 
@@ -580,6 +605,8 @@ python build.py ws63-liteos-app
 | `0x07` | IMG_CANCEL | GW→RX | 源端主动取消传输 |
 | `0x08` | CHECKPOINT | GW→RX | 分段检查点：网关分段发完后查询进度 |
 | `0x0A` | MCAST_START | GW→ALL | 组播开始：含目标地址列表 + 图片元信息 |
+| `0x0B` | PULL_REQ | RX→邻居 | 邻居拉取补包请求 (v4)：接收端向邻居节点请求缺失包 |
+| `0x0C` | PULL_RESP | 邻居→RX | 邻居拉取补包响应 (v4)：邻居节点转发缺失包 |
 | `0x85` | IMG_ACK | RX→GW | 逐包确认（ACK 模式） |
 | `0x86` | IMG_RESULT | RX→GW | 最终结果：OK / OOM / TIMEOUT / CRC_ERR |
 | `0x87` | IMG_MISSING | RX→GW | 缺包位图：`[cmd, cnt_hi, cnt_lo, bitmap[30]]` |
@@ -611,28 +638,30 @@ PC → 设备 (TCP 8080):
 命令协议: 0xFD + 0x03 → TOPO 查询
 ```
 
-### AODV 路由发现
+### DV 路由学习机制
 
 ```
-源节点 S 需要发送到目标 D（无路由时）：
+主动式距离向量 (Distance Vector) 路由 —— 完全通过 HELLO-DV 被动学习，无 RREQ/RREP/RERR:
 
-  S ──RREQ(bcast)──► A ──RREQ(bcast)──► B ──RREQ(bcast)──► D
-  │  (建反向路由S)    │  (建反向路由S)   │  (建反向路由S)   │
-  │                  │                  │                   │
-  │                  │                  │◄──RREP(unicast)── │
-  │                  │◄──RREP(unicast)──│  (建正向路由D)    │
-  │◄──RREP(unicast)──│  (建正向路由D)   │                   │
-  │  (建正向路由D)   │                  │                   │
-  │                  │                  │                   │
-  S ─────DATA───────► A ─────DATA──────► B ─────DATA───────► D
+1. 每个节点每隔 HELLO_INTERVAL (5s) 广播 HELLO-DV 消息
+2. HELLO-DV 携带 DV 摘要: [目标地址, 跳数] × N 条
+3. 接收方通过 DV 摘要学习/更新路由表:
+     • 新目标 → 添加路由 (dest, next_hop=sender, hops=dv_hops+1)
+     • 更短路径 → 更新路由
+     • 同下一跳更长 → 更新（链路变差）
+4. 毒性逆转 (Poison Reverse): 向目标邻居发送 DV 时，
+   将从该邻居学来的路由设置 hop=0xFF (无穷大)，防止计数无穷大
+5. 路由超时: 4×HELLO_INTERVAL (20s) 未刷新则自动删除
+6. 链路断裂: 邻居断开时立即清除经过该邻居的所有路由
 
-  路由发现参数:
-    RREQ 超时: 4000ms   重试: 3 次   并发: 8 路
-    路由生命周期: 60s    活跃续命: 10s
-    RREQ 去重: 32 条    RERR 最多 16 目标
+  A ──HELLO(DV: [D/1])──► B    B 学到: dest=D, via=A, hops=2
+  A ◄──HELLO(DV: [C/1])── B    A 学到: dest=C, via=B, hops=2
+  → 无需 RREQ 洪泛，2-hop 路由自动建立
+  → 更深路由通过多轮 HELLO 递进学习
+
+优势: 无路由发现延迟、实现简洁、占用内存少、收敛快
+适用: 中小规模网络 (≤128 节点)，拓扑变化频率中等
 ```
-
-HELLO 报文携带本节点邻居列表（最多 20 个），远端节点通过它**直接学习 2-hop 路由**，减少 RREQ 泛洪。序列号机制保证路由新鲜度，防止路由环路。
 
 ### 图片传输流程（FAST + 组播）
 
@@ -666,17 +695,20 @@ HELLO 报文携带本节点邻居列表（最多 20 个），远端节点通过�
 ### AIMD 流控算法
 
 ```
-初始:  W=20, D=8ms (1-hop 为例)
+初始:  W=20, D=5ms (1-hop 为例), ssthresh=50
 
 每个 CHECKPOINT 周期:
   if (全部收到, 无丢包):
-    W = min(W + W/4, W_MAX)   // Additive Increase（加性增）
-    D = max(D - 1, D_MIN)     // 减少包间延迟
+    if W < ssthresh: W = W × 2    // 慢启动——指数增长
+    else: W = W + W/4              // 拥塞避免——加性增长
+    W = min(W, W_MAX)
+    D = max(D - 1, D_MIN)          // 减少包间延迟
   else (有丢包, 位图补包):
-    W = max(W / 2, W_MIN)     // Multiplicative Decrease（乘性减）
-    D = min(D + 2, D_MAX)     // 增加包间延迟
+    ssthresh = W / 2                // 记录拥塞点
+    W = max(W / 2, W_MIN)          // Multiplicative Decrease（乘性减）
+    D = min(D + 2, D_MAX)          // 增加包间延迟
 
-W_MAX=60, W_MIN=5, D_MIN=4ms, D_MAX=30ms
+W_MAX=80, W_MIN=8, D_MIN=3ms, D_MAX=30ms
 
 FC 状态机:
   FC_IDLE → FC_START_WAIT → FC_SENDING → FC_WAIT_CHKPT →
@@ -688,21 +720,22 @@ FC 状态机:
 Receiver 通过 30 字节位图上报缺失包，精准触发选择性重传：
 
 ```
-CHKPT_ACK/MISSING 报文: [cmd, cnt_hi, cnt_lo, status, bitmap[30]]
+CHKPT_ACK/MISSING 报文: [cmd, cnt_hi, cnt_lo, status, bitmap[25]]
 
 bitmap[0] bit0 = seq 0 缺失
 bitmap[0] bit1 = seq 1 缺失
 ...
-bitmap[29] bit7 = seq 239 缺失
+bitmap[24] bit7 = seq 199 缺失
 
 Gateway 仅重传 bitmap 中标记的包（FC_RETRANSMIT 状态），不重传全部。
-最大可追踪 240 个包的缺失状态（30×8 bits）。
+最大可追踪 200 个包的缺失状态（25×8 bits）。
 补包最多 5 轮，超过则上报 CRC_ERR。
 ```
 
-### 组播 v3 机制
+### 组播 v3 + 邻居拉取补包 (v4)
 
 ```
+组播 v3 机制:
 1. App/PC 发送 MCAST_START（含目标地址列表，最多 16 个）
 2. Gateway 广播 MCAST_START 到 Mesh 全网
 3. 目标节点接收并锁定 gateway 地址开始接收
@@ -711,6 +744,11 @@ Gateway 仅重传 bitmap 中标记的包（FC_RETRANSMIT 状态），不重传�
 6. 每个 Receiver 独立回复 CHKPT_ACK / RESULT
 7. Gateway 等待所有目标 RESULT，或超时后重试（最多 3 轮）
 8. 全部完成后通过 BLE Notify / WiFi Socket 向上位机上报结果
+
+邻居拉取补包 v4 (PULL_REQ/PULL_RESP):
+- 接收端发现缺包后，优先向邻居节点发送 PULL_REQ (0x0B)
+- 邻居若已缓存该包，直接通过 PULL_RESP (0x0C) 转发
+- 减少回源重传的跳数和延迟，提高多跳场景补包效率
 ```
 
 ### RLE 编码格式
@@ -774,9 +812,9 @@ Gateway 仅重传 bitmap 中标记的包（FC_RETRANSMIT 状态），不重传�
 | **已测试规模** | 6 节点 | 1 跳/2 跳混合拓扑，稳定运行 |
 | **地址空间** | 65,533 | 0x0001 ~ 0xFFFD |
 | **单节点并发连接** | 5 | 1 Server + 4 Client（芯片硬限制）|
-| **路由表容量** | 64 条 | `MESH_ROUTE_TABLE_SIZE` 可调 |
-| **帧去重缓存** | 128 条 | 环形缓冲，自动淘汰旧条目 |
-| **最大 TTL** | 10 跳 | 支持大网络直径 |
+| **路由表容量** | 128 条 | `MESH_ROUTE_TABLE_SIZE` 可调 |
+| **帧去重缓存** | 256 条 | 环形缓冲，自动淘汰旧条目 |
+| **最大 TTL** | 15 跳 | 支持大网络直径 |
 | **组播最大目标** | 16 节点 | 单次组播同步传输 |
 | **图传缓冲区** | 96KB | 支持最大 200 包 @480B |
 
@@ -788,7 +826,7 @@ Gateway 仅重传 bitmap 中标记的包（FC_RETRANSMIT 状态），不重传�
 | **FC 缓冲** | 96KB (67%) | 图传接收缓冲区（BSS 段静态分配）|
 | **Mesh 缓存** | ~10KB | 路由表 + 连接池 + 去重缓存 |
 | **JPEG 解码** | 52KB | scratch 工作内存（零堆分配）|
-| **任务栈** | 8KB | Mesh 主任务 |
+| **任务栈** | 9KB | Mesh 主任务 (SLE_UART_TASK_STACK_SIZE=0x2400) |
 | **堆余量** | ~19KB | WiFi + BLE 运行时动态分配 |
 
 ---
@@ -805,8 +843,8 @@ sle_mesh_networking/
 │   ├── network/                       #   🔗 网络协议实现
 │   │   ├── mesh_main.c               #     🚀 入口：任务调度 + 各模块初始化 + 主循环
 │   │   ├── mesh_transport.{h,c}      #     🔗 传输层：连接池(5×) + 双角色 + 僵尸检测 + 自愈
-│   │   ├── mesh_forward.{h,c}        #     📦 协议层：消息分发 + 去重(128) + 限速 + 组播
-│   │   └── mesh_route.{h,c}          #     🗺️ 路由层：AODV RREQ/RREP/RERR + HELLO + 2-hop
+│   │   ├── mesh_forward.{h,c}        #     📦 协议层：消息分发 + 去重(256) + 限速 + 组播
+│   │   └── mesh_route.{h,c}          #     🗺️ 路由层：DV 主动式距离向量 + HELLO-DV + 2-hop + 毒性逆转
 │   ├── gateway/                       #   🌉 BLE+WiFi 网关
 │   │   └── ble_gateway.{h,c}         #     BLE GATT + AIMD 流控引擎 + 拓扑收集
 │   └── image/                         #   🖼️ 图像处理管线
@@ -861,13 +899,13 @@ sle_mesh_networking/
 | 编号 | 名称 | 说明 | 相关文件 |
 |:----:|------|------|---------|
 | P1 | 地址锁定 | 防止 HELLO 消息导致 neighbor addr 串台 | `mesh_transport.c` |
-| P2 | 路由通知 | 断连时触发 RERR 通知全网，加速收敛 | `mesh_transport.c` |
+| P2 | 路由通知 | 断连时通知路由层清除经过该邻居的路由，加速收敛 | `mesh_transport.c` |
 | P3 | Fallback 组网 | 孤立节点放宽地址大小限制，加速入网 | `mesh_transport.c` |
 | P4 | Server 地址策略 | Server 端不从 SLE 地址推导 mesh_addr | `mesh_transport.c` |
 | P6 | 三维僵尸检测 | RX 超时 / 发送失败 / 单向检测 三维判定 | `mesh_transport.c` |
 | P7 | 快速僵尸检测 | 连续发送失败 ≥10 次即判定僵尸 | `mesh_transport.c` |
-| P8 | conn_id 冲突防护 | 退避 ×4 + 冷却 30min + 上限 3 次 | `mesh_transport.c` |
-| P10 | Notify 延迟 | 新连接等 MTU 协商完成 (3s) 后再发 Notify | `mesh_transport.c` |
+| P8 | conn_id 冲突防护 | 退避 ×4 + 冷却 30min + 上限 4 次 | `mesh_transport.c` |
+| P10 | Notify 延迟 | 新连接等 MTU 协商完成 (3s) 后再发 Notify + 单向死亡检测 (20s) | `mesh_transport.c` |
 | P11 | Exchange 重试 | 优雅处理 ssapc_exchange_info_req 瞬态失败 | `sle_uart_client.c` |
 | P22 | 网络分裂自愈 | 双向连接消除 + 孤立释放 + 环路检测 | `mesh_transport.c` |
 | P22c | 分区检查 | 唯一邻居 ≤1 持续 60s → 释放 Server 槽位 | `mesh_transport.c` |
@@ -927,7 +965,7 @@ sle_mesh_networking/
 
 # ❌ 异常
 [sle mesh] conn pool full                                        ← 连接池满
-[sle mesh] RREQ timeout for dest 0x7A2C, retry 2/3              ← 路由发现失败
+[sle mesh] DV route expired for dest 0x7A2C                      ← 路由超时自动清理
 [img rx] CRC mismatch, retry_round=3                             ← 图传 CRC 校验失败
 ```
 
@@ -953,8 +991,8 @@ FC 传输期间自动抑制冗余日志（UART 打印阻塞 CPU 数毫秒，拖�
 
 理论地址空间 65,533 个（0x0001~0xFFFD）。实际受限于：
 - 单板最多 5 个并发 SLE 连接（1 Server + 4 Client，芯片硬限制）
-- 路由表默认 64 条（`MESH_ROUTE_TABLE_SIZE` 可扩展）
-- 帧去重缓存 128 条
+- 路由表默认 128 条（`MESH_ROUTE_TABLE_SIZE` 可扩展）
+- 帧去重缓存 256 条
 - 已测试：**6 节点稳定运行**（1 跳/2 跳混合拓扑，含组播）
 
 </details>
@@ -986,7 +1024,7 @@ FC 传输期间自动抑制冗余日志（UART 打印阻塞 CPU 数毫秒，拖�
 <details>
 <summary><b>Q: 图片传输速度如何？</b></summary>
 
-实测 SLE 2M PHY，Turbo 模式 (连接间隔 10ms) + AIMD 窗口 (最大 60 包)：
+实测 SLE 2M PHY，Turbo 模式 (连接间隔 10ms) + AIMD 窗口 (最大 80 包)：
 - **1 跳直连**：RAW 10.8KB ~2~4 秒，6 节点组播 ~5~8 秒
 - **2 跳中继**：~6~10 秒
 - **3 跳中继**：~12~18 秒
@@ -1032,11 +1070,11 @@ FC 传输期间自动抑制冗余日志（UART 打印阻塞 CPU 数毫秒，拖�
 <details>
 <summary><b>Q: 如何调试路由问题？</b></summary>
 
-1. 串口搜索 `RREQ`/`RREP`/`RERR` 追踪路由消息
+1. 串口搜索 `route add`/`route expired`/`link break` 追踪路由变化
 2. 使用手机 App 或 PC (WiFi: `0xFD 0x03`) 发送拓扑查询查看全网拓扑
 3. 在 `mesh_config.h` 中设置 `MESH_CONNECT_FILTER_ADDR` 强制线性拓扑
-4. 检查 `MESH_ROUTE_TIMEOUT_MS > MESH_HELLO_INTERVAL_MS × 3`
-5. RREQ 超时后会自动重试（最多 3 次），检查 RREQ_TIMEOUT_MS 是否足够大
+4. DV 路由通过 HELLO 自动学习，超时 = 4×HELLO_INTERVAL (20s)
+5. 检查节点是否在 HELLO 日志中可见（确认邻居连接正常）
 
 </details>
 
@@ -1054,21 +1092,87 @@ FC 传输期间自动抑制冗余日志（UART 打印阻塞 CPU 数毫秒，拖�
 
 ---
 
-## 🔬 技术对比
+## 🔬 与主流 Mesh 网络技术对比
 
-| 特性 | 本项目 (SLE Mesh) | BLE Mesh (SIG) | Zigbee Mesh | Thread |
-|------|:-----------------:|:--------------:|:-----------:|:------:|
-| **射频协议** | SparkLink SLE 2M | BLE 5.0 | IEEE 802.15.4 | IEEE 802.15.4 |
-| **路由方式** | AODV 按需路由 | Managed Flooding | AODV / 树形 | RPL |
-| **多跳数据** | ✅ 单播+广播+组播 | ✅ (洪泛) | ✅ | ✅ |
-| **图像传输** | ✅ 自研 FC 引擎 | ❌ | ❌ | ❌ |
-| **拥塞控制** | ✅ AIMD + 跳数自适应 | ❌ | ❌ | ❌ |
-| **位图补包** | ✅ 240 包/30 字节 | ❌ | ❌ | ❌ |
-| **组播可靠性** | ✅ 独立位图补包 | ❌ | ❌ | ✅ |
-| **WiFi 入口** | ✅ SoftAP + TCP | ❌ | ❌ | ❌ (Border Router) |
-| **图像编码** | RAW / RLE / JPEG | N/A | N/A | N/A |
-| **网络自愈** | ✅ P3+P22 多层 | 部分 | 部分 | ✅ |
-| **开源实现** | ✅ 完整协议栈 | 官方库 | 芯片厂商 | OpenThread |
+### 综合对比表
+
+| 维度 | **本项目 (SLE Mesh)** | **BLE Mesh (SIG)** | **Zigbee Mesh** | **Thread (OpenThread)** | **Wi-Fi Mesh (ESP-MDF 等)** |
+|------|:---------------------:|:------------------:|:---------------:|:----------------------:|:--------------------------:|
+| **射频协议** | SparkLink SLE 2M | BLE 5.0 | IEEE 802.15.4 | IEEE 802.15.4 | Wi-Fi 802.11n/ac |
+| **PHY 速率** | 2 Mbps | 1/2 Mbps | 250 kbps | 250 kbps | 72~866 Mbps |
+| **路由方式** | 主动式 DV (距离向量) | Managed Flooding (洪泛) | AODV / 树形 | RPL (目的导向 DAG) | 树形 / 链式 |
+| **路由开销** | 低（仅 HELLO 广播） | 极高（每包全网洪泛）| 中（按需 RREQ）| 中（DIO/DAO 维护）| 低 |
+| **单播效率** | ✅ 逐跳定向转发 | ❌ 洪泛转发 | ✅ 逐跳转发 | ✅ 逐跳转发 | ✅ 逐跳转发 |
+| **多跳数据** | ✅ 单播+广播+组播 | ✅ (洪泛) | ✅ | ✅ | ✅ |
+| **大数据传输** | ✅ AIMD FC 引擎 (96KB) | ❌ (仅短消息) | ❌ (仅短帧) | ❌ (小包为主) | ✅ (原生 TCP) |
+| **图像传输** | ✅ 自研 FC + 3 种编码 | ❌ | ❌ | ❌ | ✅ (HTTP/TCP) |
+| **拥塞控制** | ✅ AIMD + 慢启动 + 跳数自适应 | ❌ | ❌ | ❌ | ✅ (TCP 内置) |
+| **可靠补包** | ✅ 位图精确重传 (200包) | ❌ | ❌ | ❌ | ✅ (TCP 重传) |
+| **组播可靠性** | ✅ 独立位图补包 | ❌ (尽力而为) | ❌ | ✅ (MPL) | 部分 |
+| **WiFi 入口** | ✅ SoftAP + TCP 8080 | ❌ | ❌ | ❌ (需 Border Router) | ✅ (原生) |
+| **BLE 入口** | ✅ GATT 手机直连 | ✅ (原生) | ❌ (需网关) | ❌ (需网关) | ❌ (需网关) |
+| **网络自愈** | ✅ P3+P22 多层自愈 | 部分 (Friend 节点) | 部分 | ✅ (REED/Router) | 部分 |
+| **功耗特性** | 中（SLE 低功耗模式可选）| 低（LPN 模式）| 极低（睡眠调度）| 低（SED 模式）| 高 |
+| **零配置部署** | ✅ 同固件自动角色协商 | 需 Provisioner 配网 | 需 Coordinator | 需 Commissioner | 需配置 |
+| **图像编码** | RAW / RLE / JPEG 6色 | N/A | N/A | N/A | 原生支持 |
+| **开源程度** | ✅ 完整自研协议栈 | 芯片厂商 SDK | 芯片厂商 SDK | ✅ OpenThread | 部分 (ESP-MDF) |
+| **典型节点数** | 6~128 (已测 6) | 数百 | 数百 | 数百 | 数十 |
+| **典型延迟** | 2~18s (图传) | <100ms (短消息) | <100ms | <100ms | <50ms |
+| **芯片要求** | HiSilicon H3863 (SLE) | BLE 5.0 SoC | 802.15.4 SoC | 802.15.4 SoC | Wi-Fi SoC |
+
+### 核心优势分析
+
+#### 🏆 优势一：星闪 SLE 高速率 + 低延迟
+
+SLE (SparkLink Lite Edition) 拥有 **2 Mbps PHY 速率**，相比 Zigbee/Thread 的 250 kbps 高出 **8 倍**。这使得 SLE Mesh 在大数据量传输（如图片）场景下具有显著优势：
+
+| 场景 | SLE Mesh (2M) | Zigbee (250k) | Thread (250k) | BLE Mesh (1M) |
+|------|:------------:|:------------:|:------------:|:------------:|
+| 10KB 图片传输 | ~2-4s | ~30s+ (理论) | ~30s+ (理论) | 不支持 |
+| 60KB JPEG 传输 | ~8-15s | 不实际 | 不实际 | 不支持 |
+| 96KB 大图传输 | ~15-25s | 不实际 | 不实际 | 不支持 |
+
+#### 🏆 优势二：自研 AIMD 流控引擎 —— Mesh 网络的 "TCP"
+
+本项目是目前已知唯一在**无线 Mesh 网络中实现了完整类 TCP 拥塞控制**的开源方案。主流 Mesh 协议（BLE Mesh / Zigbee / Thread）均面向短消息设计，缺乏大数据可靠传输机制：
+
+- **AIMD 窗口控制**：借鉴 TCP 拥塞控制，窗口范围 8~80，慢启动 + 加性增乘性减
+- **CHECKPOINT 分段检查点**：每个窗口结束后主动查询接收状态
+- **位图精确补包**：25 字节位图覆盖 200 包，仅重传丢失包，无需全量重传
+- **跳数自适应**：1/2/3/5+ 跳分别使用差异化参数，自动匹配网络条件
+
+#### 🏆 优势三：BLE + SLE + WiFi 三射频融合
+
+在单芯片 (H3863) 上同时支持三种无线协议，提供最灵活的接入方式：
+- **BLE 5.0**：手机直连，无需额外网关硬件
+- **SLE 2M**：Mesh 骨干网，高速率低延迟
+- **WiFi SoftAP**：PC 高速批量传输入口
+
+相比之下，Zigbee/Thread 需要额外的 Border Router 或网关才能与手机/PC 通信。
+
+#### 🏆 优势四：零配置 + 树形拓扑自构建
+
+- **所有节点烧同一固件**，上电自动协商角色（Gateway/Relay/Receiver）
+- **GW_CLAIM 协议**自动构建以网关为根的树形拓扑，避免 BLE Mesh 的 Provisioner 配网流程
+- **层级级联激活**确保拓扑有序建立，避免启动冲突
+
+相比 BLE Mesh 需要 Provisioner 配网、Zigbee 需要 Coordinator 建网、Thread 需要 Commissioner 注册，本项目的部署成本最低。
+
+#### 🏆 优势五：三级图像编码 + 流式解码
+
+专为电子墨水屏场景设计的图像处理管线，在 ~143KB 堆内存中实现：
+- **RAW 1bpp**：零延迟直驱
+- **RLE 压缩**：50-80% 压缩率，流式解码
+- **JPEG 六色抖动**：Floyd-Steinberg 误差扩散，52KB 工作内存，零堆分配
+
+这是其他 Mesh 方案完全不具备的垂直应用能力。
+
+#### ⚠️ 已知局限
+
+- **生态成熟度**：SLE/星闪生态尚处于早期阶段，芯片选择有限（目前仅 H3863 系列），而 Zigbee/Thread/BLE Mesh 已有数百款芯片支持
+- **大规模验证**：已测试 6 节点稳定运行，32+ 节点的大规模组网尚待进一步验证
+- **功耗优化**：当前未深度优化低功耗模式，Zigbee/Thread 在电池供电场景下功耗表现更优
+- **标准化**：本项目为自研协议栈，非标准化协议，跨厂商互操作依赖开源共建
 
 ---
 

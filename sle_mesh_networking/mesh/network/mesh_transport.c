@@ -30,7 +30,7 @@
 #include "mesh_types.h"
 #include "mesh_config.h"
 #include "mesh_transport.h"
-#include "mesh_route.h"      /* P2: 链路断开时调用 mesh_route_on_link_break() 通知路由层生成 RERR */
+#include "mesh_route.h"      /* P2: 链路断开时调用 mesh_route_on_link_break() 通知路由层清理路由 */
 
 /* ============================================================
  *  静态变量 —— 全局连接池与接收回调
@@ -82,6 +82,9 @@ static void sle_qos_callback(uint16_t conn_id, sle_link_qos_state_t link_state)
 errcode_t mesh_transport_init(void)
 {
     (void)memset_s(&g_conn_pool, sizeof(g_conn_pool), 0, sizeof(g_conn_pool));
+    for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
+        g_conn_pool.entries[i].remote_layer = MESH_LAYER_UNKNOWN;
+    }
     g_rx_callback = NULL;
     g_sle_qos_busy = 0;
 
@@ -110,13 +113,13 @@ void mesh_transport_deinit(void)
  *
  * @return 指向空闲槽位的指针; 连接池已满时返回 NULL
  *
- * @note   调用方获取指针后需立即填充所有字段并设置 state=CONNECTED，
+ * @note   调用方获取指针后需立即填充所有字段并设置 phase (WAIT_ID 或 ACTIVE)，
  *         否则该槽位可能被其他并发路径再次分配。
  */
 static mesh_conn_entry_t *alloc_entry(void)
 {
     for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
-        if (g_conn_pool.entries[i].state == MESH_CONN_STATE_IDLE) {
+        if (g_conn_pool.entries[i].phase == CONN_IDLE) {
             return &g_conn_pool.entries[i];
         }
     }
@@ -138,7 +141,8 @@ static void free_entry(mesh_conn_entry_t *entry)
 {
     if (entry != NULL) {
         (void)memset_s(entry, sizeof(mesh_conn_entry_t), 0, sizeof(mesh_conn_entry_t));
-        entry->state = MESH_CONN_STATE_IDLE;
+        entry->phase = CONN_IDLE;
+        entry->remote_layer = MESH_LAYER_UNKNOWN;
     }
 }
 
@@ -164,6 +168,44 @@ uint16_t mesh_transport_addr_from_sle(const sle_addr_t *sle_addr)
  * ============================================================ */
 void mesh_transport_on_server_connected(uint16_t conn_id, const sle_addr_t *addr)
 {
+    /* Fix-Dedup: 清理已滞留过久的 WAIT_ID SERVER 条目, 为新连接腾出槽位。
+     *
+     * 背景: H3863 SLE 协议栈中, 所有节点作为 CLIENT 发起连接时共用同一个
+     * initiator 地址 (ee:**:**:**:8d:5c), 因此无法通过 SLE 地址区分不同的对端。
+     *
+     * 场景: 对端 CLIENT 因 P8-B 冲突断开后, SERVER 侧旧连接未收到 SLE
+     * disconnect 事件, WAIT_ID 条目占据唯一 SERVER 槽位 → 新连接被拒绝 →
+     * 同一或不同节点反复连接都被拒, 形成僵尸循环。
+     *
+     * 策略: 仅清理在 WAIT_ID 阶段滞留 >= 5s 的条目 (HELLO 通常 3s 内到达)。
+     * 若 WAIT_ID 存在不到 5s, 说明 HELLO 很可能在路上, 保留等待。 */
+    {
+        uint32_t now = osal_get_tick_ms();
+        for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
+            mesh_conn_entry_t *e = &g_conn_pool.entries[i];
+            if (e->phase != CONN_WAIT_ID || e->role != MESH_ROLE_SERVER) {
+                continue;
+            }
+            /* 计算 WAIT_ID 已等待时长 (从连接建立时刻算起) */
+            uint32_t wait_age = now - (e->notify_ready_ms - MESH_SERVER_NOTIFY_DELAY_MS);
+            if (wait_age < 5000) {
+                continue;  /* 还不到 5s, HELLO 可能在路上, 不清理 */
+            }
+            osal_printk("%s Fix-Dedup: kill stale WAIT_ID conn_id=%d "
+                        "(waited %lums, no HELLO), replaced by new conn_id=%d\r\n",
+                        MESH_LOG_TAG, e->conn_id, (unsigned long)wait_age, conn_id);
+            /* 先释放条目, 再请求 SLE 断开 (与 P7 一致) */
+            sle_addr_t disc_addr = {0};
+            disc_addr.type = 0;
+            (void)memcpy_s(disc_addr.addr, SLE_ADDR_LEN, e->sle_addr, SLE_ADDR_LEN);
+            free_entry(e);
+            if (g_conn_pool.server_count > 0) g_conn_pool.server_count--;
+            if (g_conn_pool.count > 0) g_conn_pool.count--;
+            sle_disconnect_remote_device(&disc_addr);
+            break;  /* SERVER 最多 1 个, 只需清理一个 */
+        }
+    }
+
     if (g_conn_pool.server_count >= MESH_MAX_SERVER_CONN) {
         osal_printk("%s server conn full, reject conn_id:%d\r\n", MESH_LOG_TAG, conn_id);
         return;
@@ -177,7 +219,7 @@ void mesh_transport_on_server_connected(uint16_t conn_id, const sle_addr_t *addr
 
     entry->conn_id = conn_id;
     entry->role = MESH_ROLE_SERVER;
-    entry->state = MESH_CONN_STATE_CONNECTED;
+    entry->phase = CONN_WAIT_ID;  /* FSM: Server 进入 WAIT_ID, 等待 HELLO 确认地址 */
     /* P4 补丁: Server 端不从 SLE 地址推导 mesh_addr。
      * 原因: Client 连接过来时使用的是客户端连接地址，并非对方的 Server 广播地址，
      * 二者不同会导致错误地址（如 0x5C8D）被注册并通过 HELLO 扩散到全网。
@@ -234,6 +276,13 @@ void mesh_transport_on_server_disconnected(uint16_t conn_id)
     osal_printk("%s server disconnected: conn_id=%d, mesh_addr=0x%04X, total=%d\r\n",
                 MESH_LOG_TAG, conn_id, mesh_addr, g_conn_pool.count);
 
+    /* 拓扑锁定 + SERVER 断开 = 树的父节点丢失, 需级联重置全网 */
+    if (g_tree_locked) {
+        extern volatile bool g_tree_parent_lost;
+        g_tree_parent_lost = true;
+        osal_printk("%s tree-locked: SERVER lost → parent-lost flagged\r\n", MESH_LOG_TAG);
+    }
+
     /* P2 补丁: 通知路由层链路断开。
      * 若该连接已有有效 mesh_addr，则调用 mesh_route_on_link_break()
      * 触发 RERR 消息生成，通知网络中其他节点该链路已不可用。
@@ -264,7 +313,7 @@ void mesh_transport_on_client_connected(uint16_t conn_id, const sle_addr_t *addr
 
     entry->conn_id = conn_id;
     entry->role = MESH_ROLE_CLIENT;
-    entry->state = MESH_CONN_STATE_CONNECTED;
+    entry->phase = CONN_ACTIVE;  /* FSM: Client 直接进入 ACTIVE, mesh_addr 可立即推导 */
     entry->mesh_addr = mesh_transport_addr_from_sle(addr);
     entry->last_active_ms = osal_get_tick_ms();
     /* P10 补丁: Client 端不需要 Notify 延迟窗口。
@@ -326,7 +375,7 @@ void mesh_transport_on_client_disconnected(uint16_t conn_id)
 mesh_conn_entry_t *mesh_transport_find_by_conn_id(uint16_t conn_id)
 {
     for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
-        if (g_conn_pool.entries[i].state == MESH_CONN_STATE_CONNECTED &&
+        if (g_conn_pool.entries[i].phase != CONN_IDLE &&
             g_conn_pool.entries[i].conn_id == conn_id) {
             return &g_conn_pool.entries[i];
         }
@@ -338,7 +387,7 @@ mesh_conn_entry_t *mesh_transport_find_by_conn_id(uint16_t conn_id)
 mesh_conn_entry_t *mesh_transport_find_by_mesh_addr(uint16_t mesh_addr)
 {
     for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
-        if (g_conn_pool.entries[i].state == MESH_CONN_STATE_CONNECTED &&
+        if (g_conn_pool.entries[i].phase == CONN_ACTIVE &&
             g_conn_pool.entries[i].mesh_addr == mesh_addr) {
             return &g_conn_pool.entries[i];
         }
@@ -353,7 +402,7 @@ bool mesh_transport_is_neighbor(const sle_addr_t *addr)
         return false;
     }
     for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
-        if (g_conn_pool.entries[i].state == MESH_CONN_STATE_CONNECTED) {
+        if (g_conn_pool.entries[i].phase != CONN_IDLE) {
             if (memcmp(g_conn_pool.entries[i].sle_addr, addr->addr, SLE_ADDR_LEN) == 0) {
                 return true;
             }
@@ -443,9 +492,13 @@ errcode_t mesh_transport_send_by_conn_id(uint16_t conn_id, const uint8_t *data, 
             entry->send_fail_count++;
         }
     } else {
-        /* P7: 发送成功 → 重置失败计数 (但不更新 last_active_ms,
-         * 僵尸检测仅依赖 RX 活跃度) */
-        entry->send_fail_count = 0;
+        /* P7: SERVER 连接同步发送成功即最终结果 (notify 无异步回调)
+         * CLIENT 连接: 同步仅表示队列入队成功, 真正结果由 write_cfm_cb 异步回调决定,
+         * 不能在此重置 send_fail_count 和 last_active_ms, 否则永久性 0xee 错误
+         * 的连接 (如 ssapc_exchange_info 失败) 永远无法被 P7 僵尸检测发现 */
+        if (entry->role == MESH_ROLE_SERVER) {
+            entry->send_fail_count = 0;
+        }
     }
 
     return ret;
@@ -477,7 +530,7 @@ errcode_t mesh_transport_send_to_all_neighbors(const uint8_t *data, uint16_t len
 
     for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
         mesh_conn_entry_t *entry = &g_conn_pool.entries[i];
-        if (entry->state != MESH_CONN_STATE_CONNECTED) {
+        if (entry->phase != CONN_ACTIVE) {
             continue;
         }
         if (entry->conn_id == exclude_conn_id) {
@@ -564,6 +617,13 @@ void mesh_transport_update_mesh_addr(uint16_t conn_id, uint16_t mesh_addr)
                 MESH_LOG_TAG, conn_id, entry->mesh_addr, mesh_addr);
     entry->mesh_addr = mesh_addr;
 
+    /* FSM: WAIT_ID → ACTIVE — 地址已确认, 进入活跃状态 */
+    if (entry->phase == CONN_WAIT_ID) {
+        entry->phase = CONN_ACTIVE;
+        osal_printk("%s FSM: conn_id=%d WAIT_ID -> ACTIVE (addr=0x%04X)\r\n",
+                    MESH_LOG_TAG, conn_id, mesh_addr);
+    }
+
     /* P22a: 双向连接消除 —— 检测同一 mesh_addr 是否已有另一方向的连接。
      * 若存在, 说明两节点互连 (A 是 B 的 client, B 也是 A 的 client),
      * 浪费了双方的 server 槽位。按 P3 约定: 地址小的做 Client, 大的做 Server。
@@ -573,7 +633,7 @@ void mesh_transport_update_mesh_addr(uint16_t conn_id, uint16_t mesh_addr)
         uint16_t server_conn_id = 0xFFFF, client_conn_id = 0xFFFF;
         for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
             mesh_conn_entry_t *e = &g_conn_pool.entries[i];
-            if (e->state != MESH_CONN_STATE_CONNECTED || e->mesh_addr != mesh_addr) continue;
+            if (e->phase != CONN_ACTIVE || e->mesh_addr != mesh_addr) continue;
             if (e->role == MESH_ROLE_SERVER) { has_server = true; server_conn_id = e->conn_id; }
             if (e->role == MESH_ROLE_CLIENT) { has_client = true; client_conn_id = e->conn_id; }
         }
@@ -629,7 +689,7 @@ uint8_t mesh_transport_get_all_neighbor_addrs(uint16_t *addrs, uint8_t max_count
         return 0;
     }
     for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS && count < max_count; i++) {
-        if (g_conn_pool.entries[i].state == MESH_CONN_STATE_CONNECTED &&
+        if (g_conn_pool.entries[i].phase == CONN_ACTIVE &&
             g_conn_pool.entries[i].mesh_addr != MESH_ADDR_UNASSIGNED) {
             /* P6: 去重 — 同一 mesh_addr 可能在 server 和 client 池中各有一个条目 */
             bool dup = false;
@@ -657,7 +717,7 @@ uint8_t mesh_transport_get_all_neighbor_addrs(uint16_t *addrs, uint8_t max_count
 bool mesh_transport_is_p3_neighbor(uint16_t mesh_addr)
 {
     mesh_conn_entry_t *entry = mesh_transport_find_by_mesh_addr(mesh_addr);
-    if (entry != NULL && entry->state == MESH_CONN_STATE_CONNECTED) {
+    if (entry != NULL && entry->phase == CONN_ACTIVE) {
         return entry->is_p3_fallback;
     }
     return false;
@@ -667,7 +727,7 @@ bool mesh_transport_is_p3_neighbor(uint16_t mesh_addr)
 uint8_t mesh_transport_get_p3_original_hops(uint16_t mesh_addr)
 {
     mesh_conn_entry_t *entry = mesh_transport_find_by_mesh_addr(mesh_addr);
-    if (entry != NULL && entry->state == MESH_CONN_STATE_CONNECTED && entry->is_p3_fallback) {
+    if (entry != NULL && entry->phase == CONN_ACTIVE && entry->is_p3_fallback) {
         return entry->p3_original_hops;
     }
     return 0;
@@ -703,7 +763,7 @@ uint8_t mesh_transport_cleanup_stale(void)
 
     for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
         mesh_conn_entry_t *entry = &g_conn_pool.entries[i];
-        if (entry->state != MESH_CONN_STATE_CONNECTED) {
+        if (entry->phase == CONN_IDLE || entry->phase == CONN_STALE) {
             continue;
         }
 
@@ -722,9 +782,23 @@ uint8_t mesh_transport_cleanup_stale(void)
             }
         }
 
-        if (!is_rx_timeout && !is_send_dead && !is_oneway_dead) {
+        /* WAIT_ID 超时: Server 连接等待 HELLO 超过 WAITID 阈值, 直接清理。
+         * 使用独立的 MESH_WAITID_TIMEOUT_MS (8s) 而非 ONEWAY (20s):
+         * HELLO 应在 3~5s 内到达, 8s 后未到说明 CLIENT 已断开或 P8-B 冲突 */
+        bool is_waitid_timeout = false;
+        if (entry->phase == CONN_WAIT_ID) {
+            uint32_t conn_age = now - (entry->notify_ready_ms - MESH_SERVER_NOTIFY_DELAY_MS);
+            if (conn_age >= MESH_WAITID_TIMEOUT_MS) {
+                is_waitid_timeout = true;
+            }
+        }
+
+        if (!is_rx_timeout && !is_send_dead && !is_oneway_dead && !is_waitid_timeout) {
             continue;
         }
+
+        /* FSM: 转入 STALE 阶段 */
+        entry->phase = CONN_STALE;
 
         /* 超时 或 发送持续失败 — 僵尸连接 */
         uint16_t mesh_addr = entry->mesh_addr;
@@ -732,11 +806,12 @@ uint8_t mesh_transport_cleanup_stale(void)
         mesh_role_t role = entry->role;
 
         osal_printk("%s P7 zombie detected: conn_id=%d, mesh_addr=0x%04X, role=%s, "
-                    "inactive %lums, send_fails=%d%s\r\n",
+                    "inactive %lums, send_fails=%d%s%s\r\n",
                     MESH_LOG_TAG, conn_id, mesh_addr,
                     (role == MESH_ROLE_SERVER) ? "SRV" : "CLI",
                     (unsigned long)age_ms, entry->send_fail_count,
-                    is_oneway_dead ? " [P10:oneway]" : "");
+                    is_oneway_dead ? " [P10:oneway]" : "",
+                    is_waitid_timeout ? " [WAIT_ID:timeout]" : "");
 
         /* 记录需要 SLE 断开的连接信息 */
         if (zombie_count < MESH_MAX_CONNECTIONS) {
@@ -765,6 +840,12 @@ uint8_t mesh_transport_cleanup_stale(void)
         if (role == MESH_ROLE_SERVER) {
             extern volatile bool g_need_re_announce;
             g_need_re_announce = true;
+            /* Fix-Cooldown: WAIT_ID 僵尸被清理时, 设置 3s 冷却延迟
+             * 避免同一 broken CLIENT 立即重连形成死循环 */
+            if (is_waitid_timeout) {
+                extern uint32_t g_reannounce_earliest_ms;
+                g_reannounce_earliest_ms = osal_get_tick_ms() + 3000;
+            }
         }
 
         cleaned++;
@@ -806,7 +887,7 @@ void mesh_transport_set_turbo_mode(bool enable)
     uint8_t updated = 0;
     for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
         mesh_conn_entry_t *entry = &g_conn_pool.entries[i];
-        if (entry->state != MESH_CONN_STATE_CONNECTED) {
+        if (entry->phase != CONN_ACTIVE) {
             continue;
         }
 
@@ -815,7 +896,10 @@ void mesh_transport_set_turbo_mode(bool enable)
         param.interval_min        = intv;
         param.interval_max        = intv;
         param.max_latency         = 0;
-        param.supervision_timeout = 500;  /* 5s */
+        param.supervision_timeout = enable ? 1000 : 500;  /* Fix-FC-Stable: turbo 10s / normal 5s
+                                                            * MCAST 密集发送期间 SLE 调度繁忙,
+                                                            * 5s 超时易触发 disc_reason:0x07,
+                                                            * 10s 给 keepalive 更多容错空间 */
 
         errcode_t ret = sle_update_connect_param(&param);
         if (ret == ERRCODE_SUCC) {
@@ -889,7 +973,7 @@ uint8_t mesh_transport_get_unique_neighbor_count(void)
     uint8_t count = 0;
     for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
         mesh_conn_entry_t *e = &g_conn_pool.entries[i];
-        if (e->state != MESH_CONN_STATE_CONNECTED ||
+        if (e->phase != CONN_ACTIVE ||
             e->mesh_addr == MESH_ADDR_UNASSIGNED) {
             continue;
         }
@@ -911,7 +995,7 @@ bool mesh_transport_has_bidirectional(uint16_t mesh_addr)
     bool has_server = false, has_client = false;
     for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
         mesh_conn_entry_t *e = &g_conn_pool.entries[i];
-        if (e->state != MESH_CONN_STATE_CONNECTED || e->mesh_addr != mesh_addr) continue;
+        if (e->phase != CONN_ACTIVE || e->mesh_addr != mesh_addr) continue;
         if (e->role == MESH_ROLE_SERVER) has_server = true;
         if (e->role == MESH_ROLE_CLIENT) has_client = true;
     }
@@ -966,7 +1050,7 @@ uint16_t mesh_transport_find_redundant_server(void)
 {
     for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
         mesh_conn_entry_t *e = &g_conn_pool.entries[i];
-        if (e->state != MESH_CONN_STATE_CONNECTED) continue;
+        if (e->phase != CONN_ACTIVE) continue;
         if (e->role != MESH_ROLE_SERVER) continue;
         if (e->mesh_addr == MESH_ADDR_UNASSIGNED) continue;
 

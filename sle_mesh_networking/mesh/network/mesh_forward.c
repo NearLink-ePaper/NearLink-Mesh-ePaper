@@ -1,33 +1,28 @@
 /**
  * @file  mesh_forward.c
- * @brief SLE Mesh 网络转发层实现（P1 + P2 阶段）
+ * @brief SLE Mesh 网络转发层实现
  *
  * @details 本文件实现了 SLE Mesh 转发层的全部内部逻辑，包含以下核心功能：
- *   - CRC16-CCITT 校验：多项式 0x1021，初始值 0xFFFF，用于帧数据完整性保护
- *   - 环形去重缓存（默认 64 条目）：基于 (src_addr << 16 | seq_num) 组合判重，
- *     采用环形缓冲区策略，无需显式清理，新条目自动覆盖最旧条目
- *   - 广播洪泛 + 流量控制：滑动窗口计数器（默认 20 帧/1000ms），防止广播风暴
- *   - 单播转发策略：直连邻居 → 路由表查询 → RREQ 路由发现回退（P2 阶段）
- *   - HELLO 报文处理：解析邻居列表，更新 conn_id → mesh_addr 映射，
- *     学习两跳路由（邻居的邻居可经该邻居转发到达）
- *   - 待发送队列：缓存等待路由发现的数据包，带 TTL 超时机制
- *   - AODV 路由控制报文分发：RREQ/RREP/RERR 转交 mesh_route.c 处理（P2 阶段）
- *   - 反向路由学习：从转发帧中提取源地址和下一跳信息，动态更新路由表
- *   - 统计信息采集与打印，用于运行时性能监控和问题诊断
+ *   - CRC16-CCITT 校验
+ *   - 环形去重缓存
+ *   - 广播洪泛 + 流量控制
+ *   - 单播转发策略：直连邻居 → 路由表查询 → 丢弃
+ *   - HELLO-DV 报文处理：解析 DV 路由摘要，更新全网路由表
+ *   - 反向路由学习：从转发帧中提取路由信息
+ *   - 统计信息采集与打印
  *
  * @note 关键配置参数均定义在 mesh_config.h 中，可根据实际场景调整：
  *       - MESH_DEDUP_CACHE_SIZE：去重缓存大小，默认 64，网络规模大时建议增大
  *       - MESH_FLOOD_WINDOW_MS / MESH_FLOOD_RATE_LIMIT：洪泛窗口和速率限制
- *       - MESH_PENDING_QUEUE_SIZE / MESH_PENDING_TTL_MS：待发送队列容量和超时
  *       - MESH_DEFAULT_TTL：默认 TTL 跳数，决定帧的最大传播范围
- *       - MESH_HELLO_MAX_NEIGHBORS：HELLO 报文携带的最大邻居数
+ *       - MESH_HELLO_MAX_NEIGHBORS：HELLO-DV 帧携带的最大路由条目数
  *
  * Copyright (c) 2026. All rights reserved.
  *
  * History:
  * 2026-02-07, 创建文件（P0 基础版本）。
- * 2026-02-07, P1 阶段：新增洪泛速率限制、HELLO 处理、待发送队列、统计信息。
- * 2026-02-08, P2 阶段：集成 AODV RREQ/RREP/RERR 分发，无路由时发起 RREQ 路由发现。
+ * 2026-02-07, P1 阶段：新增洪泛速率限制、HELLO 处理、统计信息。
+ * 2026-02-08, P2 阶段：替换 AODV 为 DV 主动路由，移除待发送队列。
  */
 
 #include "common_def.h"
@@ -40,6 +35,9 @@
 #include "mesh_transport.h"
 #include "mesh_route.h"
 #include "mesh_forward.h"
+
+/** @brief 最近一次应用层回调收到的帧的 hop_count */
+uint16_t g_last_rx_hop_count = 0;
 
 /* ============================================================
  *  去重缓存（环形缓冲区）
@@ -99,36 +97,7 @@ static uint32_t g_flood_window_start_ms = 0;
 static uint16_t g_flood_count_in_window = 0;
 
 /* ============================================================
- *  待发送队列（等待路由发现的数据包缓存）
- *
- *  @note 当单播发送时无可用路由，原始应用数据被缓存到此队列，
- *        同时发起 RREQ 路由发现。队列大小由 MESH_PENDING_QUEUE_SIZE 宏控制。
- *        每个条目记录目标地址、数据内容和入队时间，
- *        在主循环中由 mesh_forward_process_pending_queue() 周期检查：
- *        - 路由已发现 → 构建帧并发送
- *        - 超时（超过 MESH_PENDING_TTL_MS）→ 丢弃
- *        另外，RREP 到达时也会通过 mesh_forward_flush_pending() 立即触发发送。
- * ============================================================ */
-
-/**
- * @brief  待发送队列条目结构体
- */
-typedef struct {
-    uint8_t  used;              /**< 条目是否占用：1 = 占用，0 = 空闲 */
-    uint16_t dst_addr;          /**< 目标节点的 Mesh 地址 */
-    uint16_t data_len;          /**< 缓存的应用层数据长度（字节） */
-    uint32_t enqueue_ms;        /**< 入队时间戳（ms），用于超时判断 */
-    uint8_t  data[MESH_MAX_PAYLOAD]; /**< 缓存的原始应用层数据 */
-} mesh_pending_entry_t;
-
-/** @brief 待发送队列数组，大小由 MESH_PENDING_QUEUE_SIZE 宏定义 */
-static mesh_pending_entry_t g_pending_queue[MESH_PENDING_QUEUE_SIZE];
-
-/* ============================================================
  *  转发层统计计数器
- *  @note 统计各类帧的收发数量、丢弃原因分布、待发送队列状态等，
- *        在 mesh_forward_init() 和 mesh_forward_reset_stats() 时清零。
- *        可通过 mesh_forward_print_stats() 在调试串口输出。
  * ============================================================ */
 static mesh_forward_stats_t g_stats = { 0 };
 
@@ -295,7 +264,7 @@ static uint16_t frame_prepare_forward(mesh_frame_t *fwd, const uint8_t *data, ui
 /**
  * @brief  初始化转发层：清零所有内部状态
  * @details 依次清零去重缓存、本地序列号、应用层回调、流控窗口、
- *          待发送队列和统计计数器，以确保转发层从干净状态启动。
+ *          统计计数器，以确保转发层从干净状态启动。
  * @return ERRCODE_SUCC 成功
  */
 errcode_t mesh_forward_init(void)
@@ -309,10 +278,9 @@ errcode_t mesh_forward_init(void)
     g_flood_window_start_ms = 0;
     g_flood_count_in_window = 0;
 
-    (void)memset_s(g_pending_queue, sizeof(g_pending_queue), 0, sizeof(g_pending_queue));
     (void)memset_s(&g_stats, sizeof(g_stats), 0, sizeof(g_stats));
 
-    osal_printk("%s forward init ok (P2)\r\n", MESH_LOG_TAG);
+    osal_printk("%s forward init ok (DV)\r\n", MESH_LOG_TAG);
     return ERRCODE_SUCC;
 }
 
@@ -455,7 +423,7 @@ static bool verify_crc(const uint8_t *data, uint16_t total_len, uint16_t saved_c
  *
  *        两跳路由学习的意义：
  *        假设节点 A 收到节点 B 的 HELLO，其中邻居列表包含节点 C，
- *        则 A 学到：C 可经 B 到达（A → B → C），无需等待 RREQ。
+ *        则 A 学到：C 可经 B 到达（A → B → C）。
  * ============================================================ */
 
 /**
@@ -468,55 +436,117 @@ static void process_hello(uint16_t conn_id, const uint8_t *payload, uint16_t pay
 {
     g_stats.rx_hello++;
 
-    if (payload_len < 3) {
+    if (payload_len < 4) {
         return;
     }
 
-    /* 解析发送者的 mesh_addr（小端序：低字节在前） */
+    /* 解析发送者的 mesh_addr（小端序） */
     uint16_t sender_addr = (uint16_t)(payload[0] | (payload[1] << 8));
 
-    /* 更新 transport 层中该 conn_id 对应的 mesh_addr 映射关系 */
+    /* 解析发送者的层数 */
+    uint8_t sender_layer = payload[2];
+
+    /* 更新 transport 层 conn_id → mesh_addr 映射 */
     mesh_transport_update_mesh_addr(conn_id, sender_addr);
 
-    /* P1-fix: 验证 conn_id 的已锁定地址是否与 HELLO 中声明的地址一致。
-     * SLE 协议栈可能将 server/client 双通道复用同一 conn_id，
-     * 导致同一 conn_id 上收到不同节点的 HELLO。
-     * 若地址不匹配，丢弃此 HELLO 避免路由表污染。 */
+    /* 存储对端层数到连接条目 */
+    mesh_conn_entry_t *conn_entry = mesh_transport_find_by_conn_id(conn_id);
+    if (conn_entry != NULL) {
+        conn_entry->remote_layer = sender_layer;
+    }
+
+    /* P1-fix + F-A: 验证 conn_id 的已锁定地址.
+     * 身份不匹配时 (SLE 交叉投递), 仍继续处理 DV 路由:
+     * - 路由信息来自真实发送者, 有效可用
+     * - sender_addr 可通过其他 conn_id 到达, next_hop 按 mesh_addr 匹配 */
     uint16_t locked_addr = mesh_transport_get_mesh_addr(conn_id);
-    if (locked_addr != MESH_ADDR_UNASSIGNED && locked_addr != sender_addr) {
-        return;  /* 身份不匹配：该 conn_id 已绑定其他地址，丢弃此 HELLO */
+    bool identity_ok = (locked_addr == MESH_ADDR_UNASSIGNED || locked_addr == sender_addr);
+
+    /* 解析 DV 路由条目数量 */
+    uint8_t entry_count = payload[3];
+
+    /* DV 路由更新：每条 3 字节 [dest_lo, dest_hi, hops] */
+    uint16_t dv_data_start = 4;
+    uint16_t dv_data_len = payload_len - dv_data_start;
+    uint8_t max_entries = dv_data_len / 3;
+    if (entry_count > max_entries) {
+        entry_count = max_entries;
     }
 
-    /* 解析邻居数量，截断为 MESH_HELLO_MAX_NEIGHBORS 以防越界 */
-    uint8_t neighbor_count = payload[2];
-    if (neighbor_count > MESH_HELLO_MAX_NEIGHBORS) {
-        neighbor_count = MESH_HELLO_MAX_NEIGHBORS;
+    if (entry_count > 0) {
+        mesh_route_update_from_dv(sender_addr, payload + dv_data_start, entry_count);
+
+        /* P-ECHO: 检查对端 DV 是否包含本节点地址 —— 验证 Server notify 通路
+         * 如果对端的 DV 包含我们的地址, 说明它收到了我们的 HELLO, 即 notify 通路正常 */
+        uint16_t my_addr = g_mesh_node_addr;
+        for (uint8_t i = 0; i < entry_count; i++) {
+            uint16_t dest = (uint16_t)(payload[dv_data_start + i * 3] |
+                                       (payload[dv_data_start + i * 3 + 1] << 8));
+            if (dest == my_addr) {
+                mesh_conn_entry_t *entry = mesh_transport_find_by_conn_id(conn_id);
+                if (entry != NULL && !entry->notify_echo_ok) {
+                    entry->notify_echo_ok = true;
+                }
+                break;
+            }
+        }
+    } else if (identity_ok) {
+        /* 无 DV 条目 且 身份匹配时，记录直连邻居 1-hop 路由.
+         * 身份不匹配时跳过: sender 不在此 conn_id, 不应添加 1-hop 路由 */
+        mesh_route_update(sender_addr, sender_addr, 1,
+                          (uint32_t)MESH_DV_ROUTE_EXPIRE_MULT * MESH_HELLO_INTERVAL_MS);
     }
 
-    /* 遍历邻居列表，学习两跳路由：发送者的邻居可经发送者作为下一跳到达 */
-    uint16_t idx = 3;
-    for (uint8_t i = 0; i < neighbor_count && (idx + 1) < payload_len; i++) {
-        uint16_t nbr_addr = (uint16_t)(payload[idx] | (payload[idx + 1] << 8));
-        idx += 2;   /* 每个邻居地址占 2 字节 */
-
-        /* 跳过本节点和无效地址：不需要为自己添加路由 */
-        if (nbr_addr == g_mesh_node_addr || nbr_addr == MESH_ADDR_UNASSIGNED) {
-            continue;
+    /* 层数重算: g_my_layer = min(所有 ACTIVE 邻居的 remote_layer) + 1
+     * GW 自身固定 layer=0, 不参与重算。
+     * g_tree_locked 后跳过: 拓扑已锁定, 保持当前层数不变。
+     * 若无任何邻居有有效 layer, 则保持 UNKNOWN。 */
+    if (!g_tree_locked &&
+        (g_known_gw_addr != g_mesh_node_addr || g_mesh_node_addr == 0)) {
+        const mesh_conn_pool_t *pool = mesh_transport_get_pool();
+        uint8_t min_nbr_layer = MESH_LAYER_UNKNOWN;
+        for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
+            if (pool->entries[i].phase == CONN_ACTIVE &&
+                pool->entries[i].remote_layer < min_nbr_layer) {
+                min_nbr_layer = pool->entries[i].remote_layer;
+            }
         }
-
-        /* 已是直连邻居时不需要多跳路由：直连路径始终优先 */
-        if (mesh_transport_is_direct_neighbor(nbr_addr)) {
-            continue;
+        uint8_t new_layer = (min_nbr_layer < MESH_LAYER_UNKNOWN - 1) ?
+                            (min_nbr_layer + 1) : MESH_LAYER_UNKNOWN;
+        /* 上漂保护: 如果新 layer 比当前 layer 更大 (不含 UNKNOWN→已知),
+         * 说明失去了上行父节点, 仅剩下行子节点 → 应立即回退 UNKNOWN,
+         * 而非缓慢上漂 (否则需 ~250 个 HELLO 周期才能收敛)。
+         * 例: L1(layer=1) 失去 GW(layer=0), 仅剩 L2(layer=2) 邻居,
+         *     min=2 → new=3, 比当前 1 大 → 判定上漂, 直接 UNKNOWN。 */
+        if (new_layer != MESH_LAYER_UNKNOWN &&
+            g_my_layer != MESH_LAYER_UNKNOWN &&
+            new_layer > g_my_layer) {
+            new_layer = MESH_LAYER_UNKNOWN;
         }
+        if (new_layer != g_my_layer) {
+            osal_printk("[sle mesh] layer: %d -> %d (nbr_min=%d)\r\n",
+                        g_my_layer, new_layer, min_nbr_layer);
+            uint8_t old_layer = g_my_layer;
+            g_my_layer = new_layer;
 
-        /* 学习两跳路由：nbr_addr 可经 sender_addr 到达，跳数 = 2。
-         * 仅在路由表中不存在该目的地址的条目时才添加，
-         * 避免覆盖可能存在的更优路由。 */
-        uint16_t existing = mesh_route_lookup(nbr_addr);
-        if (existing == MESH_ADDR_UNASSIGNED) {
-            mesh_route_update(nbr_addr, sender_addr, 2, 0);
-            osal_printk("%s HELLO learned 2-hop route: 0x%04X via 0x%04X\r\n",
-                        MESH_LOG_TAG, nbr_addr, sender_addr);
+            /* 级联建树: layer 从 UNKNOWN 变为已知 → 安排 Client 扫描激活。
+             * 延迟 = layer * 15s, 确保上层先填满 Client 槽再启动下层。
+             * GW (layer=0) 的激活在 ble_gateway.c 中单独处理。 */
+            if (old_layer == MESH_LAYER_UNKNOWN && new_layer != MESH_LAYER_UNKNOWN
+                    && new_layer != MESH_LAYER_GW) {
+                extern uint32_t g_client_activate_at_ms;
+                uint32_t delay = (uint32_t)new_layer * MESH_TREE_CLIENT_DELAY_PER_LAYER_MS;
+                g_client_activate_at_ms = osal_get_tick_ms() + delay;
+                if (g_client_activate_at_ms == 0) g_client_activate_at_ms = 1;
+                osal_printk("[sle mesh] Client activation in %lums (layer=%d)\r\n",
+                            (unsigned long)delay, new_layer);
+            }
+            /* layer 从已知变为 UNKNOWN → 停止 Client 扫描 (脱离树) */
+            if (old_layer != MESH_LAYER_UNKNOWN && new_layer == MESH_LAYER_UNKNOWN) {
+                extern uint32_t g_client_activate_at_ms;
+                g_client_activate_at_ms = 0;
+                osal_printk("[sle mesh] Client deactivated (left tree)\r\n");
+            }
         }
     }
 }
@@ -528,7 +558,7 @@ static void process_hello(uint16_t conn_id, const uint8_t *payload, uint16_t pay
  *    1. 目标是直连邻居 → 直接发送（优先于路由表，避免过时路由覆盖邻居关系）
  *    2. 查路由表 → 经 next_hop 定向转发，并刷新路由有效期
  *    3. 无路由 → 受流控限制的洪泛转发（因为这是转发别人的帧，
- *       无法代替源节点发起 RREQ，只能尽力洪泛）
+ *       只能尽力洪泛）
  * ============================================================ */
 
 /**
@@ -541,6 +571,10 @@ static void forward_unicast(const uint8_t *data, uint16_t total_len, uint16_t co
 {
     /* F30: FC 活跃期间暂停单播转发, 避免并发 SLE 发送崩溃 */
     if (mesh_transport_is_tx_locked()) {
+        return;
+    }
+    /* F-C: SLE QoS 背压 — 链路拥塞时暂停转发, 防止写入队列溢出导致内存泄漏 */
+    if (mesh_transport_is_sle_busy()) {
         return;
     }
 
@@ -572,7 +606,6 @@ static void forward_unicast(const uint8_t *data, uint16_t total_len, uint16_t co
                                                          (const uint8_t *)&fwd, total_len);
         if (ret == ERRCODE_SUCC) {
             g_stats.rx_forwarded++;
-            mesh_route_touch(dst_addr);
             if (!g_mesh_log_suppress) {
                 osal_printk("%s fwd unicast: dst=0x%04X via next_hop=0x%04X\r\n",
                             MESH_LOG_TAG, dst_addr, next_hop);
@@ -583,7 +616,7 @@ static void forward_unicast(const uint8_t *data, uint16_t total_len, uint16_t co
 
     /* 策略 3: 无路由可用 → 洪泛转发（受流控限制）
      * 注意：这里是转发别人的帧，不是本节点发起的。
-     * 我们无法代替源节点发起 RREQ，只能在流控允许的范围内尽力洪泛。
+     * 我们只能在流控允许的范围内尽力洪泛。
      * 这避免了无流控洪泛带来的广播风暴问题。 */
     if (!flood_rate_check()) {
         g_stats.rx_dropped_rate++;
@@ -612,6 +645,10 @@ static void forward_broadcast(const uint8_t *data, uint16_t total_len, uint16_t 
 {
     /* F30: FC 活跃期间暂停广播转发, 避免 BT 回调与 Mesh 任务并发调用 SLE 发送 API */
     if (mesh_transport_is_tx_locked()) {
+        return;
+    }
+    /* F-C: SLE QoS 背压 — 链路拥塞时暂停转发, 防止写入队列溢出导致内存泄漏 */
+    if (mesh_transport_is_sle_busy()) {
         return;
     }
 
@@ -650,7 +687,6 @@ static void forward_broadcast(const uint8_t *data, uint16_t total_len, uint16_t 
  *           - MESH_MSG_HELLO:    转 HELLO 处理流程
  *           - MESH_MSG_BROADCAST: 交应用层 + 洪泛转发
  *           - MESH_MSG_UNICAST:  目标为本节点则交应用层，否则转发
- *           - MESH_MSG_RREQ/RREP/RERR: 转交 mesh_route 处理（P2）
  * ============================================================ */
 
 /**
@@ -749,17 +785,14 @@ void mesh_forward_on_data_received(uint16_t conn_id, const uint8_t *data, uint16
      * 如果帧的源地址不是直连邻居（即该帧经过了多跳转发），
      * 则可学习到：src_addr 可经 sender_mesh_addr 作为下一跳到达。
      * 路由跳数 = hop_count + 1（因为从本节点到 sender 还需一跳）。
-     * P20: 身份不匹配时跳过，避免用错误的 next_hop 污染路由表。
-     * P23: 使用被动学习 (dest_seq=0)，不再以帧序列号作为路由序列号。
-     *   帧的 seq_num 是单调递增的消息序列号 (非 AODV 路由序列号)，
-     *   用它作为路由 seq 会导致图片传输期间每个数据帧都覆盖路由表，
-     *   锁住 HELLO 学习路由的刷新能力，造成跳数在传输过程中反复振荡。 */
+     * P20: 身份不匹配时跳过，避免用错误的 next_hop 污染路由表。 */
     if (!identity_mismatch &&
         sender_mesh_addr != MESH_ADDR_UNASSIGNED &&
         header->src_addr != sender_mesh_addr) {
         /* src 不是直连邻居，学习反向路由：src_addr 可经 sender_mesh_addr 到达 */
         mesh_route_update(header->src_addr, sender_mesh_addr,
-                          header->hop_count + 1, 0);  /* P23: 被动学习 */
+                          header->hop_count + 1,
+                          (uint32_t)MESH_DV_ROUTE_EXPIRE_MULT * MESH_HELLO_INTERVAL_MS);
     }
 
     /* 直连邻居的单播帧：更新/添加 1 跳路由。
@@ -770,7 +803,8 @@ void mesh_forward_on_data_received(uint16_t conn_id, const uint8_t *data, uint16
         sender_mesh_addr != MESH_ADDR_UNASSIGNED &&
         header->src_addr == sender_mesh_addr) {
         mesh_route_update(header->src_addr, sender_mesh_addr,
-                          1, header->seq_num);
+                          1,
+                          (uint32_t)MESH_DV_ROUTE_EXPIRE_MULT * MESH_HELLO_INTERVAL_MS);
     }
 
     /* ---- 按消息类型分发处理 ---- */
@@ -780,19 +814,22 @@ void mesh_forward_on_data_received(uint16_t conn_id, const uint8_t *data, uint16
             return;
 
         case MESH_MSG_BROADCAST:
-            /* 广播帧：先交给应用层处理本地数据，然后转发给其他邻居 */
+            /* 广播帧：先转发给邻居，再交给应用层处理。
+             * 顺序很重要：应用层回调 (如 GW_CLAIM) 可能断开连接，
+             * 若先回调再转发，被断开的邻居收不到广播，导致 GW_CLAIM
+             * 无法传播到下游节点。先转发再回调保证全网收到。 */
+            g_last_rx_hop_count = header->hop_count;
+            g_stats.rx_for_me++;
+            forward_broadcast(data, total_len, conn_id);
             if (g_app_rx_callback != NULL) {
                 g_app_rx_callback(header->src_addr, payload, payload_len);
             }
-            g_stats.rx_for_me++;
-            forward_broadcast(data, total_len, conn_id);
             return;
 
         case MESH_MSG_UNICAST:
             if (header->dst_addr == g_mesh_node_addr) {
-                /* 目标是本节点：交给应用层处理，并刷新源地址路由有效期 */
+                /* 目标是本节点：交给应用层处理 */
                 g_stats.rx_for_me++;
-                mesh_route_touch(header->src_addr);
                 if (g_app_rx_callback != NULL) {
                     g_app_rx_callback(header->src_addr, payload, payload_len);
                 }
@@ -800,22 +837,6 @@ void mesh_forward_on_data_received(uint16_t conn_id, const uint8_t *data, uint16
                 /* 目标不是本节点：需要转发给下一跳 */
                 forward_unicast(data, total_len, conn_id);
             }
-            return;
-
-        /* ---- P2 阶段：AODV 路由控制报文分发给 mesh_route 处理 ---- */
-        case MESH_MSG_RREQ:
-            g_stats.rx_rreq++;  /* 统计接收到的 RREQ 报文数 */
-            mesh_route_process_rreq(conn_id, header, payload, payload_len);
-            return;
-
-        case MESH_MSG_RREP:
-            g_stats.rx_rrep++;  /* 统计接收到的 RREP 报文数 */
-            mesh_route_process_rrep(conn_id, header, payload, payload_len);
-            return;
-
-        case MESH_MSG_RERR:
-            g_stats.rx_rerr++;  /* 统计接收到的 RERR 报文数 */
-            mesh_route_process_rerr(conn_id, header, payload, payload_len);
             return;
 
         default:
@@ -828,10 +849,7 @@ void mesh_forward_on_data_received(uint16_t conn_id, const uint8_t *data, uint16
 /* ============================================================
  *  应用层单播发送接口
  *
- *  @note P2 阶段改进：当无可用路由时，不再盲目洪泛数据帧，改为：
- *    1. 将原始应用数据缓存到 pending queue
- *    2. 调用 mesh_route_request() 发起 RREQ 路由发现
- *    3. 待 RREP 到达后由 flush_pending 或 process_pending_queue 发出
+ *  @note DV 路由模式下，如无路由则直接丢弃并打印日志。
  * ============================================================ */
 
 /**
@@ -866,36 +884,18 @@ errcode_t mesh_forward_send_unicast(uint16_t dst_addr, const uint8_t *data, uint
 
     /* 路径 1: 目标是直连邻居 → 直接发送（最优路径） */
     if (mesh_transport_is_direct_neighbor(dst_addr)) {
-        mesh_route_touch(dst_addr);  /* 刷新路由有效期 */
         return mesh_transport_send_to_neighbor(dst_addr, (const uint8_t *)&frame, total_len);
     }
 
     /* 路径 2: 查询路由表获取下一跳 */
     uint16_t next_hop = mesh_route_lookup(dst_addr);
     if (next_hop != MESH_ADDR_UNASSIGNED) {
-        mesh_route_touch(dst_addr);  /* 刷新路由有效期 */
         return mesh_transport_send_to_neighbor(next_hop, (const uint8_t *)&frame, total_len);
     }
 
-    /* 路径 3: 无可用路由 → 缓存数据 + 发起 RREQ 路由发现（P2 策略，不再洪泛） */
-    osal_printk("%s send unicast: no route to 0x%04X, starting RREQ\r\n",
+    /* 路径 3: 无可用路由 → DV 协议下路由始终主动维护，无路由即不可达，丢弃 */
+    osal_printk("%s send unicast: no route to 0x%04X, drop\r\n",
                 MESH_LOG_TAG, dst_addr);
-
-    /* 尝试加入待发送队列（查找第一个空闲槽位） */
-    for (uint8_t i = 0; i < MESH_PENDING_QUEUE_SIZE; i++) {
-        if (!g_pending_queue[i].used) {
-            g_pending_queue[i].used = 1;
-            g_pending_queue[i].dst_addr = dst_addr;
-            g_pending_queue[i].data_len = len;
-            g_pending_queue[i].enqueue_ms = osal_get_tick_ms();
-            (void)memcpy_s(g_pending_queue[i].data, MESH_MAX_PAYLOAD, data, len);
-            g_stats.pending_enqueued++;
-            break;
-        }
-    }
-
-    /* 发起 RREQ 路由发现：广播请求其他节点帮助寻找到 dst_addr 的路径 */
-    mesh_route_request(dst_addr);
 
     return ERRCODE_SUCC;
 }
@@ -943,165 +943,68 @@ errcode_t mesh_forward_send_broadcast(const uint8_t *data, uint16_t len)
  */
 errcode_t mesh_forward_send_hello(void)
 {
-    uint8_t hello_payload[3 + MESH_HELLO_MAX_NEIGHBORS * 2];
-    uint16_t idx = 0;
-
-    /* 填入本节点 Mesh 地址（小端序：低字节在前） */
-    hello_payload[idx++] = (uint8_t)(g_mesh_node_addr & 0xFF);
-    hello_payload[idx++] = (uint8_t)((g_mesh_node_addr >> 8) & 0xFF);
-
-    /* 获取当前所有直连邻居的 Mesh 地址列表 */
+    /* Poison Reverse: 为每个邻居单独构建 DV-HELLO，poisoned routes hops=0xFF */
     uint16_t nbr_addrs[MESH_HELLO_MAX_NEIGHBORS];
     uint8_t nbr_count = mesh_transport_get_all_neighbor_addrs(nbr_addrs, MESH_HELLO_MAX_NEIGHBORS);
-
-    hello_payload[idx++] = nbr_count;   /* 邻居数量 */
-    for (uint8_t i = 0; i < nbr_count; i++) {
-        hello_payload[idx++] = (uint8_t)(nbr_addrs[i] & 0xFF);          /* 邻居地址低字节 */
-        hello_payload[idx++] = (uint8_t)((nbr_addrs[i] >> 8) & 0xFF);   /* 邻居地址高字节 */
+    if (nbr_count == 0) {
+        return ERRCODE_SUCC;
     }
 
-    /* 构建帧，然后将 TTL 强制设为 1（HELLO 仅传播一跳），并重新计算 CRC */
+    /* DV-HELLO 载荷格式: [own_addr(2B)] [my_layer(1B)] [entry_count(1B)] [dest(2B)|hops(1B)] ... */
+    uint8_t hello_payload[4 + MESH_ROUTE_TABLE_SIZE * 3];
     static mesh_frame_t frame;
-    uint16_t total_len = mesh_forward_build_frame(&frame, MESH_MSG_HELLO,
-                                                   MESH_ADDR_BROADCAST,
-                                                   hello_payload, idx);
-    if (total_len == 0) {
-        return ERRCODE_FAIL;
+
+    for (uint8_t n = 0; n < nbr_count; n++) {
+        if (nbr_addrs[n] == MESH_ADDR_UNASSIGNED) {
+            continue;
+        }
+
+        /* 填入本节点 Mesh 地址（小端序） */
+        hello_payload[0] = (uint8_t)(g_mesh_node_addr & 0xFF);
+        hello_payload[1] = (uint8_t)((g_mesh_node_addr >> 8) & 0xFF);
+
+        /* 填入本节点层数 */
+        hello_payload[2] = g_my_layer;
+
+        /* 构建针对该邻居的 DV 路由摘要（Poison Reverse） */
+        uint8_t entry_count = mesh_route_build_dv_summary(hello_payload + 4,
+                                                           MESH_ROUTE_TABLE_SIZE,
+                                                           nbr_addrs[n]);
+        hello_payload[3] = entry_count;
+        uint16_t idx = 4 + entry_count * 3;
+
+        /* 构建帧，TTL 强制设为 1（HELLO 仅传播一跳），重新计算 CRC */
+        uint16_t total_len = mesh_forward_build_frame(&frame, MESH_MSG_HELLO,
+                                                       MESH_ADDR_BROADCAST,
+                                                       hello_payload, idx);
+        if (total_len == 0) {
+            continue;
+        }
+        frame.header.ttl = 1;
+        frame_calc_and_set_crc(&frame, total_len);
+
+        mesh_transport_send_to_neighbor(nbr_addrs[n],
+                                        (const uint8_t *)&frame, total_len);
     }
-    frame.header.ttl = 1;
-    frame_calc_and_set_crc(&frame, total_len);
 
     g_stats.tx_hello++;
-    return mesh_transport_send_to_all_neighbors((const uint8_t *)&frame, total_len, 0xFFFF);
-}
-
-/* ============================================================
- *  待发送队列处理（主循环周期调用）
- *
- *  @note 遍历队列中所有占用的条目，对每个条目执行：
- *        1. 超时检查：当前时间 - 入队时间 > MESH_PENDING_TTL_MS → 丢弃
- *        2. 路由可用性检查：查询路由表 + 检查直连邻居 → 构建帧并发送
- *        建议调用间隔：100~500ms，根据系统性能和实时性需求调整。
- * ============================================================ */
-
-/**
- * @brief  处理待发送队列（主循环周期调用）
- */
-void mesh_forward_process_pending_queue(void)
-{
-    uint32_t now = osal_get_tick_ms();
-
-    for (uint8_t i = 0; i < MESH_PENDING_QUEUE_SIZE; i++) {
-        if (!g_pending_queue[i].used) {
-            continue;
-        }
-
-        /* 检查是否超时：入队时间超过 MESH_PENDING_TTL_MS 则放弃 */
-        if (now - g_pending_queue[i].enqueue_ms > MESH_PENDING_TTL_MS) {
-            g_pending_queue[i].used = 0;
-            g_stats.pending_expired++;
-            osal_printk("%s pending expired: dst=0x%04X\r\n",
-                        MESH_LOG_TAG, g_pending_queue[i].dst_addr);
-            continue;
-        }
-
-        /* 检查路由是否已可用（路由表查询） */
-        uint16_t dst = g_pending_queue[i].dst_addr;
-        uint16_t next_hop = mesh_route_lookup(dst);
-
-        /* 同时检查目标是否已成为直连邻居（可能在等待期间新连接建立） */
-        if (next_hop == MESH_ADDR_UNASSIGNED && mesh_transport_is_direct_neighbor(dst)) {
-            next_hop = dst;
-        }
-
-        if (next_hop != MESH_ADDR_UNASSIGNED) {
-            /* 路由已发现：构建单播帧并发送，然后释放队列槽位 */
-            static mesh_frame_t frame;
-            uint16_t total_len = mesh_forward_build_frame(&frame, MESH_MSG_UNICAST, dst,
-                                                           g_pending_queue[i].data,
-                                                           g_pending_queue[i].data_len);
-            if (total_len > 0) {
-                mesh_transport_send_to_neighbor(next_hop, (const uint8_t *)&frame, total_len);
-                g_stats.pending_sent++;
-                osal_printk("%s pending sent: dst=0x%04X via 0x%04X\r\n",
-                            MESH_LOG_TAG, dst, next_hop);
-            }
-            g_pending_queue[i].used = 0;
-        }
-    }
-}
-
-/* ============================================================
- *  立即刷新待发送队列中指定目标的缓存包（P2 阶段）
- *
- *  @note 当 RREP 路由应答到达后，由 mesh_route 模块调用本函数，
- *        将队列中目标地址为 dest_addr 的所有缓存包立即发出。
- *        这避免了等待 process_pending_queue 的下一次轮询周期，
- *        减小路由发现到数据发出的延迟。
- * ============================================================ */
-
-/**
- * @brief  刷新待发送队列中指定目标的缓存包（RREP 触发）
- * @param[in] dest_addr  目标节点 Mesh 地址
- */
-void mesh_forward_flush_pending(uint16_t dest_addr)
-{
-    uint16_t next_hop = mesh_route_lookup(dest_addr);
-
-    if (next_hop == MESH_ADDR_UNASSIGNED && mesh_transport_is_direct_neighbor(dest_addr)) {
-        next_hop = dest_addr;
-    }
-
-    if (next_hop == MESH_ADDR_UNASSIGNED) {
-        osal_printk("%s flush_pending: still no route to 0x%04X\r\n",
-                    MESH_LOG_TAG, dest_addr);
-        return;
-    }
-
-    for (uint8_t i = 0; i < MESH_PENDING_QUEUE_SIZE; i++) {
-        if (g_pending_queue[i].used && g_pending_queue[i].dst_addr == dest_addr) {
-            static mesh_frame_t frame;
-            uint16_t total_len = mesh_forward_build_frame(&frame, MESH_MSG_UNICAST, dest_addr,
-                                                           g_pending_queue[i].data,
-                                                           g_pending_queue[i].data_len);
-            if (total_len > 0) {
-                mesh_transport_send_to_neighbor(next_hop, (const uint8_t *)&frame, total_len);
-                g_stats.pending_sent++;
-                osal_printk("%s pending sent (RREP): dst=0x%04X via 0x%04X\r\n",
-                            MESH_LOG_TAG, dest_addr, next_hop);
-            }
-            g_pending_queue[i].used = 0;
-        }
-    }
+    return ERRCODE_SUCC;
 }
 
 /* ============================================================
  *  统计信息接口
- *  @note 提供统计信息的获取、重置和打印功能，
- *        用于运行时性能监控和问题诊断。
  * ============================================================ */
 
-/**
- * @brief  获取转发层统计信息（只读）
- * @return 指向内部统计结构体的常量指针
- */
 const mesh_forward_stats_t *mesh_forward_get_stats(void)
 {
     return &g_stats;
 }
 
-/**
- * @brief  重置转发层统计信息（所有计数器清零）
- */
 void mesh_forward_reset_stats(void)
 {
     (void)memset_s(&g_stats, sizeof(g_stats), 0, sizeof(g_stats));
 }
 
-/**
- * @brief  打印转发层统计信息到调试串口
- * @details 输出内容包括 TX、RX、DROP、HELLO、PENDING、AODV 各项计数。
- */
 void mesh_forward_print_stats(void)
 {
     osal_printk("%s === Forward Stats ===\r\n", MESH_LOG_TAG);
@@ -1113,11 +1016,4 @@ void mesh_forward_print_stats(void)
                 g_stats.rx_dropped_dup, g_stats.rx_dropped_ttl,
                 g_stats.rx_dropped_crc, g_stats.rx_dropped_rate);
     osal_printk("%s HELLO rx=%d\r\n", MESH_LOG_TAG, g_stats.rx_hello);
-    osal_printk("%s PENDING: enq=%d, sent=%d, expired=%d\r\n", MESH_LOG_TAG,
-                g_stats.pending_enqueued, g_stats.pending_sent, g_stats.pending_expired);
-    osal_printk("%s AODV: rreq tx/rx=%d/%d, rrep tx/rx=%d/%d, rerr tx/rx=%d/%d\r\n",
-                MESH_LOG_TAG,
-                g_stats.tx_rreq, g_stats.rx_rreq,
-                g_stats.tx_rrep, g_stats.rx_rrep,
-                g_stats.tx_rerr, g_stats.rx_rerr);
 }

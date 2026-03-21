@@ -77,10 +77,7 @@ extern "C" {
 typedef enum {
     MESH_MSG_UNICAST     = 0x01,    /* 单播数据帧：携带应用层有效载荷，逐跳转发 */
     MESH_MSG_BROADCAST   = 0x02,    /* 广播数据帧：全网洪泛，去重缓存防止环路 */
-    MESH_MSG_RREQ        = 0x10,    /* 路由请求 (Route Request)：洪泛寻找目标路由 */
-    MESH_MSG_RREP        = 0x11,    /* 路由应答 (Route Reply)：沿反向路径单播回源 */
-    MESH_MSG_RERR        = 0x12,    /* 路由错误 (Route Error)：通知链路断裂影响的路由 */
-    MESH_MSG_HELLO       = 0x20,    /* 邻居发现报文：周期广播，携带本节点邻居列表 */
+    MESH_MSG_HELLO       = 0x20,    /* 邻居发现 + 距离向量路由报文：周期广播，携带 DV 路由摘要 */
 } mesh_msg_type_t;
 
 /* ============================================================
@@ -139,17 +136,21 @@ typedef enum {
 } mesh_role_t;
 
 /* ============================================================
- *  连接状态枚举
+ *  连接阶段枚举 (Connection FSM)
  *
  *  跟踪单条 SLE 连接的生命周期阶段。
- *  状态转换：IDLE → CONNECTING → CONNECTED → DISCONNECTED → IDLE
+ *  状态转换:
+ *    Server: IDLE → WAIT_ID (等待HELLO) → ACTIVE → STALE → IDLE
+ *    Client: IDLE → ACTIVE → STALE → IDLE
+ *    异常:   WAIT_ID → IDLE (P10 one-way超时, 无需link_break)
+ *            ACTIVE  → IDLE (正常disconnect)
  * ============================================================ */
 typedef enum {
-    MESH_CONN_STATE_IDLE         = 0,   /* 空闲 */
-    MESH_CONN_STATE_CONNECTING   = 1,   /* 连接中 */
-    MESH_CONN_STATE_CONNECTED    = 2,   /* 已连接 */
-    MESH_CONN_STATE_DISCONNECTED = 3,   /* 已断开 */
-} mesh_conn_state_t;
+    CONN_IDLE     = 0,   /* 空闲槽位, 可被 alloc_entry() 分配 */
+    CONN_WAIT_ID  = 1,   /* Server 已物理连接, 等待首个 HELLO 确认 mesh_addr */
+    CONN_ACTIVE   = 2,   /* 正常活跃: mesh_addr 已知, 可收发数据 */
+    CONN_STALE    = 3,   /* 僵尸确认: 等待 cleanup 执行 SLE 断连并释放槽位 */
+} mesh_conn_phase_t;
 
 /* ============================================================
  *  连接条目结构 — 连接池 (mesh_transport.c) 中的单条记录
@@ -162,7 +163,7 @@ typedef enum {
  *    mesh_addr    : 对端 Mesh 16-bit 短地址
  *    sle_addr[6]  : 对端 SLE 6-byte MAC 地址 (用于地址校验)
  *    role         : 本端在该连接中的角色 (Server/Client)
- *    state        : 连接状态
+ *    phase        : 连接阶段 (IDLE/WAIT_ID/ACTIVE/STALE)
  *
  *  活性检测字段 (P6/P7 僵尸检测)：
  *    last_active_ms   : 最后收到数据的时间戳 (仅 RX 方向更新)。
@@ -188,14 +189,16 @@ typedef struct {
     uint16_t         mesh_addr;         /* 对端 Mesh 16-bit 短地址 */
     uint8_t          sle_addr[6];       /* 对端 SLE 6-byte MAC 地址 (用于 disconnect 地址校验) */
     mesh_role_t      role;              /* 本端角色: MESH_ROLE_SERVER / MESH_ROLE_CLIENT */
-    mesh_conn_state_t state;            /* 连接状态 */
+    mesh_conn_phase_t phase;            /* 连接阶段: IDLE/WAIT_ID/ACTIVE/STALE */
     int8_t           rssi;              /* 信号强度 (预留, 当前未使用) */
     uint32_t         last_active_ms;    /* 最后收到数据的时间戳 (仅 RX 更新, 用于僵尸检测) */
     uint8_t          send_fail_count;   /* 连续 API 级发送失败计数 (成功时重置, 用于僵尸检测) */
     uint32_t         notify_ready_ms;   /* Server 连接: 此时刻后才允许发 notify (P10 延迟) */
     bool             rx_from_peer;      /* 是否曾收到对端数据 (P10 单向死亡检测) */
+    bool             notify_echo_ok;    /* Server连接: 对端DV是否包含本节点 (notify通路验证) */
     bool             is_p3_fallback;    /* 是否为 P3 远距离回退直连 */
     uint8_t          p3_original_hops;  /* P3 连接前路由表中到该目标的跳数 */
+    uint8_t          remote_layer;      /* 对端在网关树中的层数 (从 HELLO 学习, 0xFF=未知) */
 } mesh_conn_entry_t;
 
 /* ============================================================
@@ -228,12 +231,12 @@ typedef enum {
 typedef void (*mesh_rx_callback_t)(uint16_t src_addr, const uint8_t *data, uint16_t len);
 
 /**
- * @brief 连接状态变化回调 (预留, 当前未使用)
+ * @brief 连接阶段变化回调 (预留, 当前未使用)
  * @param mesh_addr  对端 Mesh 地址
- * @param state      新的连接状态
+ * @param phase      新的连接阶段
  * @param role       本端在该连接中的角色
  */
-typedef void (*mesh_conn_change_callback_t)(uint16_t mesh_addr, mesh_conn_state_t state, mesh_role_t role);
+typedef void (*mesh_conn_change_callback_t)(uint16_t mesh_addr, mesh_conn_phase_t phase, mesh_role_t role);
 
 #ifdef __cplusplus
 #if __cplusplus
