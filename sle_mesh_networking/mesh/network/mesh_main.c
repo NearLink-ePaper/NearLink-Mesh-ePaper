@@ -24,6 +24,7 @@
  *        - 周期扫描新邻居（无邻居时 2s / 有邻居时 MESH_SCAN_INTERVAL_MS）
  *        - 路由表老化 + P3 重连列表清理 + P6/P7 僵尸连接清理
  *        - P3 广播持续化：连接建立/断开后自动重启 SLE 广播
+ *        - P1 待发送队列处理 + P2 RREQ 超时重试
  *        - 60s 周期统计打印
  *        - BLE 断线处理 + 拓扑收集 tick + 图片流控 tick
  *
@@ -33,7 +34,7 @@
  *     - ROLE_RECEIVER: 叶子节点，仅被动接收
  *
  *   ──────────── 消息协议 ────────────
- *     5 种消息类型：HELLO-DV / DATA / ACK / TOPO_REQ / TOPO_RESP
+ *     8 种消息类型：HELLO / DATA / ACK / RREQ / RREP / RERR / TOPO_REQ / TOPO_RESP
  *     应用层消息由 mesh_app_data_received 统一分发：
  *       - 0xFE 01/02 : 全网拓扑请求/响应
  *       - 0xFD       : O2 Turbo 控制帧
@@ -53,7 +54,7 @@
  *
  * History:
  *   2026-02-07, 创建文件。
- *   2026-02-08, P2: 路由协议迭代（AODV→DV）。
+ *   2026-02-08, P2: 在主循环中增加 RREQ 超时处理。
  *   2026-02-11, 新增 BLE 网关集成 (BLE+SLE 共存)。
  */
 
@@ -117,7 +118,6 @@ extern void sle_uart_start_scan(void);
 extern errcode_t sle_uart_server_adv_init(void);
 extern errcode_t sle_uart_announce_register_cbks(void);
 extern void sle_uart_client_reconnect_cleanup(void);  /**< P3: 重连黑名单老化清理 */
-extern void sle_uart_client_clear_backoff(void);       /**< 清空退避表 (GW Client-only) */
 
 /**
  * @brief P3: 重启广播标志（volatile，跨中断/回调使用）
@@ -131,12 +131,6 @@ extern void sle_uart_client_clear_backoff(void);       /**< 清空退避表 (GW 
  */
 volatile bool g_need_re_announce = false;
 
-/* Fix-Cooldown: P7 僵尸清理后的重新广播冷却时间戳。
- * 防止同一个 broken CLIENT 在僵尸被清理后立即重连形成死循环。
- * 值为 osal_get_tick_ms() + 冷却时间, 在此之前不执行 re-announce。
- * 非 static: 由 mesh_transport.c P7 清理函数通过 extern 写入。 */
-uint32_t g_reannounce_earliest_ms = 0;
-
 /* ===================================================================
  *  Section 3: 全局变量 —— 运行时节点地址
  *
@@ -145,30 +139,6 @@ uint32_t g_reannounce_earliest_ms = 0;
  *  值域: 0x0001~0xFFFD（有效），0x0000 表示未分配（自动模式 pending）。
  * =================================================================== */
 uint16_t g_mesh_node_addr = 0;
-
-/** @brief 全网已知网关地址, 收到 GW_CLAIM 后设置, 初始 0 = 未知 */
-uint16_t g_known_gw_addr = 0;
-
-/** @brief 最近一次 app 回调收到的 hop_count (在 mesh_forward.c 中定义) */
-/* g_last_rx_hop_count 定义在 mesh_forward.c */
-
-/** @brief 本节点在网关树中的层数, 0xFF = 未知 */
-uint8_t g_my_layer = MESH_LAYER_UNKNOWN;
-
-/** @brief GW Server 拆卸定时器, 0 = 未安排 */
-uint32_t g_gw_server_teardown_ms = 0;
-
-/** @brief GW Client-only 模式标志 */
-bool g_gw_client_only_mode = false;
-
-/** @brief Client 扫描激活时间戳, 0 = 未激活 (Server-only) */
-uint32_t g_client_activate_at_ms = 0;
-
-/** @brief 拓扑锁定标志: true 时禁止一切拓扑变更 */
-bool g_tree_locked = false;
-
-/** @brief 树父节点丢失标志 (SERVER 断连 + g_tree_locked 时设置) */
-volatile bool g_tree_parent_lost = false;
 
 /**
  * @brief 初始化本节点 Mesh 地址
@@ -491,107 +461,41 @@ static void mesh_build_hex_dump(char *buf, uint16_t bufsize, const uint8_t *data
  *
  * @note 拓扑协议包和控制帧在处理后直接 return，不转发给手机/用户层。
  */
-
-/**
- * @brief 重置本节点为 Server-only 模式 (树解散)
- *
- * 清除树状态, 断开所有 CLIENT 连接, 恢复 SLE 广播。
- * 用于: 收到 GW_RESET / 检测到父节点丢失时。
- */
-static void mesh_do_server_only_reset(void)
-{
-    osal_printk("%s ===== RESET TO SERVER-ONLY (layer=%d) =====\r\n",
-                MESH_LOG_TAG, g_my_layer);
-
-    g_tree_locked = false;
-    g_known_gw_addr = 0;
-    g_my_layer = MESH_LAYER_UNKNOWN;
-    g_client_activate_at_ms = 0;
-    g_tree_parent_lost = false;
-
-    /* 断开所有 CLIENT 连接 (子节点的 SERVER 会断开, 触发它们的级联重置) */
-    const mesh_conn_pool_t *pool = mesh_transport_get_pool();
-    for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
-        if (pool->entries[i].phase != CONN_IDLE &&
-            pool->entries[i].role == MESH_ROLE_CLIENT) {
-            mesh_transport_force_disconnect(pool->entries[i].conn_id);
-        }
-    }
-
-    /* 恢复 SLE Server 广播, 等待下一次网关连接 */
-    g_need_re_announce = true;
-}
-
 static void mesh_app_data_received(uint16_t src_addr, const uint8_t *data, uint16_t len)
 {
     /* ---- 全网拓扑协议: 0xFE 前缀 (由 BLE 网关发起全网拓扑采集) ---- */
     if (len >= 2 && data[0] == 0xFE) {
         if (data[1] == 0x01) {
             /* TOPO_REQ (0xFE 01 [GW_HI GW_LO]): 收到全网拓扑查询请求 → 回复自己的邻居列表
-             * F17: 新格式携带网关地址 (len>=4)，使用单播回复; 旧格式 (len==2) 兼容广播回复
-             *
-             * 16 节点增强: 除了直连邻居, 还携带 DV 路由表中的远端节点。
-             * 这样即使远端节点自身的 TOPO_RESP 丢失, 网关也能通过
-             * 中间节点的路由表间接发现它们。 */
+             * F17: 新格式携带网关地址 (len>=4)，使用单播回复; 旧格式 (len==2) 兼容广播回复 */
             uint16_t my_addr = mesh_get_my_addr();
-
-            /* 收集直连邻居 + 路由表, 去重合并 */
-            uint16_t all_addrs[24];  /* 5 邻居 + 最多 ~19 路由条目 */
-            uint8_t  all_hops[24];
-            uint8_t  total = 0;
-
-            /* 先添加直连邻居 (hop=1) */
             uint16_t nbr_addrs[8];
             uint8_t nbr_cnt = mesh_transport_get_all_neighbor_addrs(nbr_addrs, 8);
-            for (uint8_t i = 0; i < nbr_cnt && total < 24; i++) {
-                all_addrs[total] = nbr_addrs[i];
-                all_hops[total] = 1;
-                total++;
-            }
 
-            /* 再添加路由表中的远端节点 (去重) */
-            uint16_t rt_addrs[20];
-            uint8_t  rt_hops[20];
-            uint8_t  rt_cnt = mesh_route_get_all_destinations(rt_addrs, rt_hops, 20);
-            for (uint8_t i = 0; i < rt_cnt && total < 24; i++) {
-                /* 跳过已在邻居列表中的 */
-                bool dup = false;
-                for (uint8_t j = 0; j < nbr_cnt; j++) {
-                    if (rt_addrs[i] == nbr_addrs[j]) { dup = true; break; }
-                }
-                if (!dup) {
-                    all_addrs[total] = rt_addrs[i];
-                    all_hops[total] = rt_hops[i];
-                    total++;
-                }
-            }
-
-            /* 组建 TOPO_RESP 报文: FE 02 ADDR_HI ADDR_LO ENTRY_CNT [ADDR_HI ADDR_LO HOP]...
-             * v2: 每个条目从 2 字节扩展为 3 字节 (增加 hop), 网关端可区分直连和路由 */
-            uint8_t resp[80];  /* 5 + 24*3 = 77B max */
+            /* 组建 TOPO_RESP 报文: FE 02 ADDR_HI ADDR_LO NBR_CNT [NBR_HI NBR_LO]... (大端序) */
+            uint8_t resp[32];
             resp[0] = 0xFE;
             resp[1] = 0x02;
             resp[2] = (my_addr >> 8) & 0xFF;
             resp[3] = my_addr & 0xFF;
-            resp[4] = total;
+            resp[4] = nbr_cnt;
             uint8_t pos = 5;
-            for (uint8_t i = 0; i < total && pos + 2 < (uint8_t)sizeof(resp); i++) {
-                resp[pos++] = (all_addrs[i] >> 8) & 0xFF;
-                resp[pos++] = all_addrs[i] & 0xFF;
-                resp[pos++] = all_hops[i];
+            for (uint8_t i = 0; i < nbr_cnt && pos + 1 < (uint8_t)sizeof(resp); i++) {
+                resp[pos++] = (nbr_addrs[i] >> 8) & 0xFF;
+                resp[pos++] = nbr_addrs[i] & 0xFF;
             }
 
-            /* F17: 优先单播回复网关 (更可靠)，旧格式退化为广播 */
+            /* F17: 优先单播回复网关 (更可靠: AODV 保证送达)，旧格式退化为广播 */
             if (len >= 4) {
                 uint16_t gw_addr = ((uint16_t)data[2] << 8) | data[3];
                 mesh_send(gw_addr, resp, pos);
+                osal_printk("%s topo RESP unicast to gw=0x%04X: self=0x%04X, nbrs=%d\r\n",
+                            MESH_LOG_TAG, gw_addr, my_addr, nbr_cnt);
             } else {
                 mesh_broadcast(resp, pos);
+                osal_printk("%s topo RESP broadcast (legacy): self=0x%04X, nbrs=%d\r\n",
+                            MESH_LOG_TAG, my_addr, nbr_cnt);
             }
-            osal_printk("%s topo RESP: self=0x%04X, gw=0x%04X, nbrs=%d, routes=%d, total=%d\r\n",
-                        MESH_LOG_TAG, my_addr,
-                        (len >= 4) ? (((uint16_t)data[2] << 8) | data[3]) : 0xFFFF,
-                        nbr_cnt, total - nbr_cnt, total);
             return;  /* 拓扑协议包不转发给手机 / 用户回调 */
         }
         if (data[1] == 0x02 && len >= 5) {
@@ -599,38 +503,6 @@ static void mesh_app_data_received(uint16_t src_addr, const uint8_t *data, uint1
             ble_gateway_on_topo_resp(data, len);
             return;  /* 不转发给手机 */
         }
-    }
-
-    /* ---- GW_CLAIM: 网关确认 (0xFC 前缀) ---- */
-    if (len >= 4 && data[0] == MESH_GW_CLAIM_MAGIC && data[1] == MESH_GW_CLAIM_CMD) {
-        uint16_t gw_addr = ((uint16_t)data[2] << 8) | data[3];
-
-        /* 防止自己处理自己发的 GW_CLAIM */
-        if (gw_addr == g_mesh_node_addr) {
-            return;
-        }
-
-        osal_printk("%s GW_CLAIM: gateway=0x%04X (hop=%d)\r\n",
-                    MESH_LOG_TAG, gw_addr, g_last_rx_hop_count);
-        g_known_gw_addr = gw_addr;
-        /* 级联建树模式: GW_CLAIM 仅用于设置 g_known_gw_addr,
-         * 不再触发 Server 释放。建树由层级传播驱动:
-         * GW 主动连接 L1, L1 学习 layer 后连接 L2, 依次类推。 */
-        return;  /* 控制帧不转发给用户层 */
-    }
-
-    /* ---- GW_RESET: 网关断连通知 (0xFC 0x02) ---- */
-    if (len >= 4 && data[0] == MESH_GW_CLAIM_MAGIC && data[1] == MESH_GW_RESET_CMD) {
-        uint16_t gw_addr = ((uint16_t)data[2] << 8) | data[3];
-        /* GW 自身不处理 (GW 的重置在 ble_gateway.c 中直接完成) */
-        if (gw_addr == g_mesh_node_addr) {
-            return;
-        }
-        osal_printk("%s GW_RESET from gw=0x%04X, resetting to server-only\r\n",
-                    MESH_LOG_TAG, gw_addr);
-        /* 广播已由 mesh_forward 转发给下游, 本地执行重置即可 */
-        mesh_do_server_only_reset();
-        return;
     }
 
     /* ---- O2+F19: Turbo 控制帧 (0xFD 前缀) —— 远端下发快速传输模式开关 ---- */
@@ -657,8 +529,8 @@ static void mesh_app_data_received(uint16_t src_addr, const uint8_t *data, uint1
         return;  /* 控制帧不转发给用户层 */
     }
 
-    /* ---- 图片传输命令 (0x04~0x0C) → image_receiver 模块处理 ---- */
-    if (len >= 1 && (data[0] >= 0x04 && data[0] <= 0x0C)) {
+    /* ---- 图片传输命令 (0x04~0x08, 0x0A) → image_receiver 模块处理 ---- */
+    if (len >= 1 && ((data[0] >= 0x04 && data[0] <= 0x08) || data[0] == 0x0A)) {
         if (image_receiver_on_data(src_addr, data, len)) {
             return;  /* 图片命令已处理，不转发给手机/用户回调 */
         }
@@ -806,6 +678,8 @@ static void mesh_uart_rx_handler(const void *buffer, uint16_t length, bool error
  *    - 扫描新邻居            : 无邻居时 2s / 有邻居时 MESH_SCAN_INTERVAL_MS
  *    - 路由清理 + P6/P7 僵尸清理 : 每 10s
  *    - P3 广播持续化          : g_need_re_announce 触发
+ *    - P1 待发送队列          : 每 tick 处理
+ *    - P2 RREQ 超时重试       : 每 tick 检查
  *    - 统计打印              : 每 60s
  *    - BLE 断线检测           : 每 tick
  *    - 拓扑收集/图片流控 tick   : 每 tick
@@ -924,30 +798,20 @@ static void *mesh_main_task(const char *arg)
     while (1) {
         uint32_t now = osal_get_tick_ms();
 
-        /* 周期性 HELLO
-         * Fix-FC-Stable: FC 活跃期间抑制 HELLO 广播。
-         * HELLO 广播占用 SLE 带宽, 在 MCAST 密集发送时可能导致
-         * SLE 调度器来不及处理 keepalive, 引发 supervision timeout 断连。
-         * FC 最长约 2~3 分钟, 远小于路由过期时间 (20s×4=80s+), HELLO
-         * 恢复后路由表会在 1~2 个 HELLO 周期内刷新, 不影响拓扑稳定性。 */
+        /* 周期性 HELLO */
         if (now - last_hello_ms >= MESH_HELLO_INTERVAL_MS) {
-            if (mesh_transport_get_neighbor_count() > 0 && !ble_gateway_fc_is_active()) {
+            if (mesh_transport_get_neighbor_count() > 0) {
                 mesh_forward_send_hello();
             }
             last_hello_ms = now;
         }
 
-        /* 周期性扫描新邻居 —— 级联建树策略:
-         * 1) Client 未激活 (g_client_activate_at_ms==0 或未到期) → 不扫描
-         *    节点在学习到 layer 前只运行 Server, 不主动连接。
-         * 2) 激活后根据 layer 调整扫描间隔:
-         *    - GW/L1: 每 2s 扫描一次 (快速填满 Client 槽)
-         *    - L2+: 每 5s 扫描一次
-         * 3) g_tree_locked 后停止扫描, 不再建立新连接 */
-        bool client_active = (g_client_activate_at_ms != 0 &&
-                              now >= g_client_activate_at_ms);
-        if (client_active && !g_tree_locked &&
-            now - last_scan_ms >= (g_my_layer <= 1 ? 2000u : MESH_SCAN_INTERVAL_MS)) {
+        /* 周期性扫描新邻居 —— 自适应间隔策略:
+         * - 无邻居时: 每 2s 扫描一次 (WHY: 加速孤立节点的首次发现)
+         * - 有邻居但 Client 未满: 每 MESH_SCAN_INTERVAL_MS 扫描一次 */
+        uint32_t scan_interval = (mesh_transport_get_neighbor_count() == 0)
+                                 ? 2000 : MESH_SCAN_INTERVAL_MS;
+        if (now - last_scan_ms >= scan_interval) {
             if (mesh_transport_get_client_conn_count() < MESH_MAX_CLIENT_CONN
                     && !ble_gateway_fc_is_active()) {
                 sle_uart_start_scan();
@@ -955,163 +819,34 @@ static void *mesh_main_task(const char *arg)
             last_scan_ms = now;
         }
 
-        /* 路由表老化 + P3 重连列表老化 + P6/P7 僵尸连接清理 (每 10s)
-         * g_tree_locked 后跳过僵尸清理: 拓扑已锁定, 不允许主动断开任何连接。
-         * Fix-FC-Stable: FC 活跃期间也跳过僵尸清理。
-         * 路由老化仍然执行 (无副作用)。 */
+        /* 路由表老化 + P3 重连列表老化 + P6/P7 僵尸连接清理 (每 10s) */
         if (now - last_route_cleanup_ms >= 10000) {
             mesh_route_cleanup();
             sle_uart_client_reconnect_cleanup();
-            if (!g_tree_locked && !ble_gateway_fc_is_active()) {
-                uint8_t zombie_cleaned = mesh_transport_cleanup_stale();
-                if (zombie_cleaned > 0) {
-                    osal_printk("%s P7 cleanup: removed %d zombie(s)\r\n",
-                                MESH_LOG_TAG, zombie_cleaned);
-                }
+            uint8_t zombie_cleaned = mesh_transport_cleanup_stale();
+            if (zombie_cleaned > 0) {
+                osal_printk("%s P7 cleanup: removed %d zombie(s)\r\n",
+                            MESH_LOG_TAG, zombie_cleaned);
             }
             last_route_cleanup_ms = now;
-        }
-
-        /* P-ECHO: Server notify 通路检测 (每 10s 检查一次)
-         * g_tree_locked 后跳过: 拓扑锁定时不允许主动断开任何连接。
-         * Fix-FC-Stable: FC 期间跳过 P-ECHO 检测。 */
-        {
-            static uint32_t last_echo_check_ms = 0;
-            if (!g_tree_locked && now - last_echo_check_ms >= 10000 && !ble_gateway_fc_is_active()) {
-                last_echo_check_ms = now;
-                for (uint16_t ci = 0; ci < MESH_MAX_CONNECTIONS; ci++) {
-                    mesh_conn_entry_t *e = mesh_transport_find_by_conn_id(ci);
-                    if (e == NULL) continue;
-                    if (e->role != MESH_ROLE_SERVER || e->phase != CONN_ACTIVE) continue;
-                    if (e->notify_echo_ok) continue;
-                    /* 需要至少 20s 才判定 (4 个 HELLO 周期足够对端收到并反馈) */
-                    if (e->last_active_ms == 0 || now - e->last_active_ms > 30000) continue;
-                    uint32_t active_duration = now - (e->notify_ready_ms > 3000 ?
-                                                      e->notify_ready_ms - 3000 : 0);
-                    if (active_duration < 20000) continue;
-                    osal_printk("%s P-ECHO: server conn_id=%d addr=0x%04X notify broken "
-                                "(no echo in %dms), force disconnect\r\n",
-                                MESH_LOG_TAG, ci, e->mesh_addr, active_duration);
-                    mesh_transport_force_disconnect(ci);
-                    break;  /* 每轮只断开一个, 避免同时大量断连 */
-                }
-            }
-        }
-
-        /* GW Server 拆卸定时器: 手机连接后延迟断开 Server, 进入 Client-only 模式。
-         * 解决 H3863 SLE 栈 conn_id 冲突: Server 和 Client 都被分配 conn_id=0,
-         * 导致 GW 永远无法建立 Client 连接。断开 Server 后 conn_id=0 释放给 Client 使用。 */
-        if (g_gw_server_teardown_ms != 0 && now >= g_gw_server_teardown_ms) {
-            g_gw_server_teardown_ms = 0;
-            g_gw_client_only_mode = true;
-            const mesh_conn_pool_t *teardown_pool = mesh_transport_get_pool();
-            for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
-                if (teardown_pool->entries[i].phase == CONN_ACTIVE &&
-                    teardown_pool->entries[i].role == MESH_ROLE_SERVER) {
-                    osal_printk("%s GW client-only: disconnect server conn_id=%d "
-                                "(addr=0x%04X)\r\n",
-                                MESH_LOG_TAG, teardown_pool->entries[i].conn_id,
-                                teardown_pool->entries[i].mesh_addr);
-                    mesh_transport_force_disconnect(teardown_pool->entries[i].conn_id);
-                }
-            }
-            sle_stop_announce(1);
-            sle_uart_client_clear_backoff();
-            /* 激活 GW 的 Client 扫描 (立即开始) */
-            g_client_activate_at_ms = osal_get_tick_ms();
-            if (g_client_activate_at_ms == 0) g_client_activate_at_ms = 1;
-            osal_printk("%s GW entering Client-only mode, Client scan active\r\n",
-                        MESH_LOG_TAG);
         }
 
         /* P3: 广播持续化 — 连接建立/断开后重启广播 */
         if (g_need_re_announce) {
             g_need_re_announce = false;
-            /* GW Client-only 模式下不重启 Server 广播 */
-            if (g_gw_client_only_mode) {
-                /* 静默跳过, GW 不需要 Server 广播 */
-            }
-            /* Fix-Cooldown: 若处于冷却期 (P7 僵尸清理后), 延迟 re-announce
-             * 避免 broken CLIENT 立即重连形成 WAIT_ID 僵尸循环 */
-            else if (g_reannounce_earliest_ms != 0 &&
-                     osal_get_tick_ms() < g_reannounce_earliest_ms) {
-                g_need_re_announce = true;  /* 保留标志, 下次循环再检查 */
-            } else {
-                g_reannounce_earliest_ms = 0;
-                osal_msleep(200);  /* 等连接过程稳定 */
-                if (mesh_transport_get_server_conn_count() < MESH_MAX_SERVER_CONN) {
-                    errcode_t adv_ret = sle_start_announce(1); /* SLE_ADV_HANDLE_DEFAULT = 1 */
-                    osal_printk("%s re-announce %s (server_conn=%d)\r\n", MESH_LOG_TAG,
-                                (adv_ret == 0) ? "ok" : "fail",
-                                mesh_transport_get_server_conn_count());
-                }
+            osal_msleep(200);  /* 等连接过程稳定 */
+            if (mesh_transport_get_server_conn_count() < MESH_MAX_SERVER_CONN) {
+                errcode_t adv_ret = sle_start_announce(1); /* SLE_ADV_HANDLE_DEFAULT = 1 */
+                osal_printk("%s re-announce %s (server_conn=%d)\r\n", MESH_LOG_TAG,
+                            (adv_ret == 0) ? "ok" : "fail",
+                            mesh_transport_get_server_conn_count());
             }
         }
 
         /* ============================================================
-         *  拓扑锁定: Client 扫描激活后 3s 自动锁定
-         *  每层节点有 3s 的扫描窗口连接子节点, 之后永久冻结拓扑。
+         *  P22c/d: 网络分裂自愈 — 周期性检查并修复
          *
-         *  不依赖 g_known_gw_addr — GW_CLAIM 在手机刚连时广播,
-         *  此时 GW 还没有 mesh 邻居, 广播到 0 人, 非 GW 节点
-         *  永远收不到 GW_CLAIM。改用 g_client_activate_at_ms 判断。
-         * ============================================================ */
-        {
-            static uint32_t tree_lock_conn_start_ms = 0;
-            uint8_t nbr_now = mesh_transport_get_neighbor_count();
-            bool client_activated = (g_client_activate_at_ms != 0 &&
-                                     now >= g_client_activate_at_ms);
-            if (!g_tree_locked && client_activated && nbr_now > 0) {
-                if (tree_lock_conn_start_ms == 0) {
-                    tree_lock_conn_start_ms = now;
-                    if (tree_lock_conn_start_ms == 0) tree_lock_conn_start_ms = 1;
-                } else if (now - tree_lock_conn_start_ms >= MESH_TREE_LOCK_DELAY_MS) {
-                    g_tree_locked = true;
-                    osal_printk("%s ===== TREE LOCKED (layer=%d, nbrs=%d) =====\r\n",
-                                MESH_LOG_TAG, g_my_layer, nbr_now);
-
-                    /* GW 锁定后重新广播 GW_CLAIM:
-                     * 手机刚连时的 GW_CLAIM 广播到 0 人 (此时无邻居),
-                     * 现在 GW 已连接 4 个 L1, 重新广播确保全网收到。 */
-                    if (g_known_gw_addr == g_mesh_node_addr && g_mesh_node_addr != 0) {
-                        uint8_t claim[4] = { MESH_GW_CLAIM_MAGIC, MESH_GW_CLAIM_CMD,
-                                             (uint8_t)(g_mesh_node_addr >> 8),
-                                             (uint8_t)(g_mesh_node_addr & 0xFF) };
-                        mesh_broadcast(claim, sizeof(claim));
-                        osal_msleep(50);
-                        mesh_broadcast(claim, sizeof(claim));
-                        osal_printk("%s GW_CLAIM re-broadcast x2 (now have %d nbrs)\r\n",
-                                    MESH_LOG_TAG, nbr_now);
-                    }
-                }
-            } else if (!g_tree_locked) {
-                tree_lock_conn_start_ms = 0;  /* Client 未激活或无邻居, 重置计时 */
-            }
-        }
-
-        /* ============================================================
-         *  父节点丢失: SERVER 断连 + g_tree_locked → 级联重置
-         *  GW 掉电时 L1 的 SERVER 断连, L1 广播 GW_RESET 并重置,
-         *  断开 CLIENT → L2 的 SERVER 断连, 依次级联, 全网恢复 Server-only。
-         * ============================================================ */
-        if (g_tree_parent_lost) {
-            osal_printk("%s Tree parent lost! Broadcasting GW_RESET and resetting\r\n",
-                        MESH_LOG_TAG);
-            if (g_known_gw_addr != 0) {
-                uint8_t reset[4] = { MESH_GW_CLAIM_MAGIC, MESH_GW_RESET_CMD,
-                                     (uint8_t)(g_known_gw_addr >> 8),
-                                     (uint8_t)(g_known_gw_addr & 0xFF) };
-                mesh_broadcast(reset, sizeof(reset));
-                osal_msleep(50);
-                mesh_broadcast(reset, sizeof(reset));
-            }
-            mesh_do_server_only_reset();
-        }
-
-        /* ============================================================
-         *  P22c/d: 网络分裂自愈 — g_tree_locked 后完全跳过
-         *
-         *  拓扑锁定后不再主动断连:
+         *  两种修复场景:
          *  (1) P22c 小分区孤立: 唯一邻居 ≤ 1 持续超过阈值,
          *      说明此节点处于 2 节点小岛. 主动断开 server 连接
          *      释放槽位, 重新广播, 允许其他分区节点连入.
@@ -1119,52 +854,19 @@ static void *mesh_main_task(const char *arg)
          *      其他邻居也可到达, 说明此 server 连接冗余 (形成环路),
          *      断开以释放 server 槽位给跨分区连接使用.
          * ============================================================ */
-        if (!g_tree_locked) {
         {
             static uint32_t last_p22_ms = 0;
             static uint32_t p22c_isolation_start_ms = 0;
-            static uint32_t p22c_cooldown_until = 0;   /* P22c 冷却截止时间 */
-            static uint32_t p22e_zero_conn_start = 0;  /* P22e: 零连接起始时间 */
             if (now - last_p22_ms >= MESH_P22C_HEAL_INTERVAL_MS) {
                 uint8_t unique_nbrs = mesh_transport_get_unique_neighbor_count();
-                uint8_t total_conns = mesh_transport_get_neighbor_count();
 
-                /* P22e: 完全孤立恢复 — 零连接超过 120s 时重启 SLE 广播.
-                 * 当节点所有连接丢失且无法扫描到任何邻居时,
-                 * 可能 SLE announce 已停止. 强制重启确保可被发现. */
-                if (total_conns == 0) {
-                    if (p22e_zero_conn_start == 0) {
-                        p22e_zero_conn_start = now;
-                    } else if (now - p22e_zero_conn_start >= 120000) {
-                        osal_printk("%s P22e: 0 connections for %lus, force re-announce\r\n",
-                                    MESH_LOG_TAG,
-                                    (unsigned long)((now - p22e_zero_conn_start) / 1000));
-                        sle_start_announce(1);
-                        p22e_zero_conn_start = now;  /* 重置, 每 120s 重试一次 */
-                    }
-                } else {
-                    p22e_zero_conn_start = 0;
-                }
-
-                /* P22c: 小分区检测 —— 唯一邻居 == 1 且 server 满 且无 client 连接
-                 * 条件: unique_nbrs 必须恰好 == 1 (排除 0: 已完全孤立, 断连无意义)
-                 * 增加条件: client_count == 0 (纯被动节点才触发),
-                 * 有 client 连接说明拓扑非对称孤岛, 断 server 无益.
-                 * 僵尸冷却期不触发: 若刚清理了 WAIT_ID 僵尸, 孤立可能是暂时的.
-                 * 冷却期: 触发后 180s 内不再重复触发, 避免无效振荡.
+                /* P22c: 小分区检测 —— 唯一邻居 ≤ 1 且 server 满
                  * 豁免条件 (不触发断连):
                  *   1. 网关已连手机 — 断开唯一邻居会导致网关孤立
                  *   2. 流控引擎活跃 — FC 传输期间断连导致传输失败
                  *   3. 图片接收中 — 正在接收图片数据，断连导致丢包 */
-                if (now < p22c_cooldown_until) {
-                    /* 冷却期内, 不累积孤立计时 */
-                    p22c_isolation_start_ms = 0;
-                } else if (unique_nbrs == 1 &&
+                if (unique_nbrs <= 1 &&
                     mesh_transport_get_server_conn_count() >= MESH_MAX_SERVER_CONN &&
-                    mesh_transport_get_client_conn_count() == 0 &&
-                    g_my_layer == MESH_LAYER_UNKNOWN &&  /* 已入树节点不触发: L1 在
-                        Client 激活前只有1个邻居(GW), 但这是正常的树形结构 */
-                    g_reannounce_earliest_ms == 0 &&  /* Fix-P22c: 僵尸冷却期不触发 */
                     !ble_gateway_is_connected() &&
                     !ble_gateway_fc_is_active() &&
                     image_receiver_get_info()->state != IMG_STATE_RECEIVING) {
@@ -1175,7 +877,7 @@ static void *mesh_main_task(const char *arg)
                         /* 找到 server 连接并断开 */
                         const mesh_conn_pool_t *pool = mesh_transport_get_pool();
                         for (uint8_t i = 0; i < MESH_MAX_CONNECTIONS; i++) {
-                            if (pool->entries[i].phase == CONN_ACTIVE &&
+                            if (pool->entries[i].state == MESH_CONN_STATE_CONNECTED &&
                                 pool->entries[i].role == MESH_ROLE_SERVER) {
                                 osal_printk("%s P22c: isolated (%d unique nbrs for %lus), "
                                             "drop server conn_id=%d to re-advertise\r\n",
@@ -1183,8 +885,7 @@ static void *mesh_main_task(const char *arg)
                                             (unsigned long)((now - p22c_isolation_start_ms) / 1000),
                                             pool->entries[i].conn_id);
                                 mesh_transport_force_disconnect(pool->entries[i].conn_id);
-                                p22c_isolation_start_ms = 0;
-                                p22c_cooldown_until = now + 180000; /* 3 分钟冷却 */
+                                p22c_isolation_start_ms = now; /* 重置, 防止连续触发 */
                                 break;
                             }
                         }
@@ -1207,18 +908,22 @@ static void *mesh_main_task(const char *arg)
                 last_p22_ms = now;
             }
         }
-        } /* end if (!g_tree_locked) — P22c/d/e 守卫 */
 
-        /* 定期打印统计 (每60秒), 含 BLE 网关状态 + 树锁定状态 */
+        /* P1: 处理待发送队列 */
+        mesh_forward_process_pending_queue();
+
+        /* P2: RREQ 超时重试检查 */
+        mesh_route_process_rreq_timeouts();
+
+        /* 定期打印统计 (每60秒), 含 BLE 网关状态 */
         if (now - last_stats_ms >= 60000) {
             mesh_forward_print_stats();
-            osal_printk("%s neighbors=%d (unique=%d), routes=%d, ble_gw=%s, layer=%d, locked=%d\r\n",
+            osal_printk("%s neighbors=%d (unique=%d), routes=%d, ble_gw=%s\r\n",
                         MESH_LOG_TAG,
                         mesh_transport_get_neighbor_count(),
                         mesh_transport_get_unique_neighbor_count(),
                         mesh_route_get_count(),
-                        ble_gateway_is_connected() ? "connected" : "idle",
-                        g_my_layer, g_tree_locked);
+                        ble_gateway_is_connected() ? "connected" : "idle");
             last_stats_ms = now;
         }
 

@@ -55,8 +55,7 @@
 #define SLE_CONN_INTV_MAX_DEFAULT                 0x64      /**< 连接间隔上限: 0x64 × 125μs = 12.5ms (与 min 相同则固定间隔) */
 #define SLE_ADV_INTERVAL_MIN_DEFAULT              0xC8      /**< 广播间隔下限: 0xC8 × 125μs = 25ms; 减小可加快被发现速度但增加功耗 */
 #define SLE_ADV_INTERVAL_MAX_DEFAULT              0xC8      /**< 广播间隔上限: 与 min 相同则固定 25ms */
-#define SLE_CONN_SUPERVISION_TIMEOUT_DEFAULT      0x320     /**< 连接监督超时: 0x320 × 10ms = 8000ms; Fix-FC-Stable: 从 5s 提升至 8s,
-                                                                *  FC MCAST 期间 SLE 调度繁忙, 5s 超时频繁触发 disc_reason:0x07 断连 */
+#define SLE_CONN_SUPERVISION_TIMEOUT_DEFAULT      0x1F4     /**< 连接监督超时: 0x1F4 × 10ms = 5000ms; 超时未收到包则断连 */
 #define SLE_CONN_MAX_LATENCY                      0x1F3     /**< 最大连接延迟: 从设备可跳过的连接间隔数; 0x1F3 ≈ 499 (极限省电) */
 #define SLE_ADV_TX_POWER  10                                /**< 广播 TX 功率 (dBm); 扫描响应中以 TLV 形式携带 */
 #define SLE_ADV_HANDLE_DEFAULT                    1         /**< 广播句柄 ID; SLE 协议栈支持多组广播, 本模块仅使用 1 组 */
@@ -429,30 +428,6 @@ errcode_t sle_uart_server_adv_init(void)
 
     sle_set_default_announce_param();
     sle_set_default_announce_data();
-
-#if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
-    /* Fix-UniAddr: 设置全局设备地址 = 广播地址, 使 CLIENT 发起连接时使用
-     * 本节点的唯一地址而非协议栈默认的共享地址 (ee:**:**:**:8d:5c)。
-     *
-     * 问题: H3863 SLE 协议栈中, 所有芯片 CLIENT initiator 共用同一个默认地址,
-     * 导致 SERVER 端无法通过 SLE 地址区分不同的连接发起方。
-     *
-     * 说明: 广播地址已通过 sle_announce_param_t.own_addr 单独设置,
-     * 此处调用 sle_set_local_addr 仅影响 CLIENT 发起连接时的 initiator 地址。
-     * 如果 SDK 不支持此 API 或返回错误, 不影响正常功能, 仅退化为旧行为。 */
-    {
-        sle_addr_t local = {0};
-        local.type = 0;  /* SLE_ADDRESS_TYPE_PUBLIC */
-        (void)memcpy_s(local.addr, SLE_ADDR_LEN, g_local_addr, SLE_ADDR_LEN);
-        errcode_t addr_ret = sle_set_local_addr(&local);
-        osal_printk("%s Fix-UniAddr: set local addr [%02x:%02x:%02x:%02x:%02x:%02x] %s\r\n",
-                    SLE_UART_SERVER_LOG,
-                    local.addr[0], local.addr[1], local.addr[2],
-                    local.addr[3], local.addr[4], local.addr[5],
-                    (addr_ret == 0) ? "ok" : "fail(fallback to default)");
-    }
-#endif
-
     ret = sle_start_announce(SLE_ADV_HANDLE_DEFAULT);
     if (ret != ERRCODE_SLE_SUCCESS) {
         sample_at_log_print("%s sle_start_announce fail :%x\r\n", SLE_UART_SERVER_LOG, ret);

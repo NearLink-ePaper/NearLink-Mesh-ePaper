@@ -258,9 +258,9 @@ static void backoff_record_conflict(const uint8_t *addr)
     e->conflict_count++;
     e->connecting = false;
 
-    /* 冲突退避仅基于冲突次数, 不与普通失败次数叠加 */
+    /* 冲突使用更大的退避倍率 */
     uint32_t delay = MESH_BACKOFF_INIT_MS;
-    for (uint8_t i = 1; i < e->conflict_count && i < 6; i++) {
+    for (uint8_t i = 1; i < e->fail_count && i < 6; i++) {
         delay *= MESH_CONNID_CONFLICT_BACKOFF_MULT;
     }
     if (delay > MESH_BACKOFF_MAX_MS) delay = MESH_BACKOFF_MAX_MS;
@@ -292,25 +292,6 @@ static void backoff_clear(const uint8_t *addr)
         }
         e->active = false;
     }
-}
-
-/**
- * @brief  清空整个退避表 (GW 进入 Client-only 模式时调用)
- *
- * GW 断开 Server 连接后, 之前因 conn_id 冲突积累的退避记录已无效,
- * 清空后 GW 能立即尝试连接所有发现的节点。
- */
-void sle_uart_client_clear_backoff(void)
-{
-    for (int i = 0; i < MESH_BACKOFF_MAX; i++) {
-        g_backoff_table[i].active = false;
-        g_backoff_table[i].fail_count = 0;
-        g_backoff_table[i].conflict_count = 0;
-        g_backoff_table[i].next_retry_ms = 0;
-        g_backoff_table[i].connecting = false;
-    }
-    g_outgoing_pending = false;
-    osal_printk("[sle uart client] backoff table cleared (Client-only mode)\r\n");
 }
 
 /**
@@ -671,11 +652,6 @@ static void sle_uart_client_sample_seek_result_info_cbk(sle_seek_result_info_t *
         return;
     }
 
-    /* 拓扑锁定: 树已稳定, 不再发起任何新连接 */
-    if (g_tree_locked) {
-        return;
-    }
-
     /* P2 测试: 连接白名单过滤 (强制拓扑, 静默跳过) */
 #if (MESH_CONNECT_FILTER_ADDR != 0x0000)
     if (remote_mesh_addr != MESH_CONNECT_FILTER_ADDR) {
@@ -683,99 +659,57 @@ static void sle_uart_client_sample_seek_result_info_cbk(sle_seek_result_info_t *
     }
 #endif
 
-    /* ============================================================
-     *  P3-Tree: 平衡树拓扑构建策略
+    /* P3: 连接去重 — 约定地址小的做 Client, 大的做 Server.
+     * 如果对方地址比我小, 应由对方主动连我, 我不连它. 静默跳过.
+     * 例外: 当 FILTER 明确指定了目标时, 无论地址大小都强制连接
+     *       (用于构造菱形等非线性拓扑)
      *
-     *  目标: 形成分支因子≤4 的宽树, 16 节点最深 2~3 跳
-     *        (对比旧纯地址排序的链式拓扑 6+ 跳)。
-     *
-     *  原 P3: 地址小的做 Client, 大的做 Server → 大量节点
-     *  竞争同一小地址节点的 Server 槽位, 退化为链。
-     *
-     *  新 P3: 保留地址比较作为默认方向仲裁 (防止双方同时连接),
-     *  但增加"树收纳"机制:
-     *    - remote > my_addr: 正常连接 (我做 Client, 对方做 Server)
-     *    - remote < my_addr:
-     *      (a) 我已入网(有邻居) 且 对方不可路由(孤立) → 主动收纳
-     *          (无视地址大小, 我做 Client 将对方纳入子树)
-     *      (b) 对方已可路由 → 跳过 (不必重复连接)
-     *      (c) 我也没入网 → 旧 P3-Fallback 逻辑 (启动/分区自愈)
-     *
-     *  树形成原理:
-     *    1. 开机阶段: 最小地址节点先通过原 P3 连接4个大地址节点 (根)
-     *    2. 这4个节点获得邻居后, 通过树收纳连接更多孤立节点 (第2层)
-     *    3. Server=1 硬限制保证每节点只有1个父连接, 天然树结构
-     *    4. P9 阈值降至2, 已可路由的节点不再浪费 Client 槽位
-     * ============================================================ */
+     * P3-Fallback: 两种触发条件 (满足其一即放宽):
+     *   1. 启动初期: 超过 MESH_P3_FALLBACK_TIMEOUT_MS 且唯一邻居 < 2
+     *   2. 分区检测: 唯一邻居在过去 PARTITION_HEAL_TIMEOUT 内持续 < 3,
+     *      说明网络可能已分裂, 需要主动向小地址节点发起连接来修复分区.
+     * P22b: 使用唯一邻居计数 (去重), 避免双向连接虚高邻居数. */
     uint16_t my_addr = g_mesh_node_addr;
 #if (MESH_CONNECT_FILTER_ADDR == 0x0000)
-    /* 级联建树模式: 节点已在树中 (layer已知) 时, 跳过 P3 地址排序。
-     * 任何在树中的节点都应主动连接未发现的节点, 无论地址大小。 */
-    if (g_my_layer != MESH_LAYER_UNKNOWN) {
-        /* 在树中: 跳过 P3, 直接进入连接逻辑 */
-        if (g_outgoing_pending || backoff_should_skip(seek_result_data->addr.addr)) {
-            return;
+    if (remote_mesh_addr != 0 && remote_mesh_addr < my_addr) {
+        /* 检查回退条件 */
+        static uint32_t s_p3_first_check_ms = 0;
+        static uint32_t s_last_nbr_sufficient_ms = 0;  /* 上次邻居 >= 3 的时间 */
+        uint32_t now_ms = osal_get_tick_ms();
+        if (s_p3_first_check_ms == 0) {
+            s_p3_first_check_ms = now_ms;
+            if (s_p3_first_check_ms == 0) s_p3_first_check_ms = 1;
+            s_last_nbr_sufficient_ms = now_ms;
         }
-    } else if (remote_mesh_addr != 0 && remote_mesh_addr < my_addr) {
-        /* GW_CLAIM 强连模式: 网关无视地址大小, 向任何节点主动连接,
-         * 以占满 Client 槽, 使自己成为树的根节点。 */
-        if (g_known_gw_addr == my_addr && my_addr != 0) {
-            if (g_outgoing_pending || backoff_should_skip(seek_result_data->addr.addr)) {
-                return;
-            }
-            osal_printk("%s GW-Root: connect to 0x%04X (I am gateway)\r\n",
-                        SLE_UART_CLIENT_LOG, remote_mesh_addr);
-            /* 直接进入连接流程, 跳过 P3 地址检查 */
-        } else {
+        uint32_t elapsed = now_ms - s_p3_first_check_ms;
+        /* P22b: 使用唯一邻居数而非连接数, 双向连接不重复计算 */
         uint8_t nbr_count = mesh_transport_get_unique_neighbor_count();
-        bool remote_reachable = (mesh_route_lookup(remote_mesh_addr) != MESH_ADDR_UNASSIGNED);
 
-        /* P3-Tree 收纳: 我已入网(有邻居) 且 对方孤立(不可路由)
-         * → 无视地址大小, 主动 Client 连接, 将对方纳入子树。
-         * 对方 Server 槽位已满时连接会失败, 自动退避, 无副作用。 */
-        if (nbr_count >= 1 && !remote_reachable) {
-            if (g_outgoing_pending || backoff_should_skip(seek_result_data->addr.addr)) {
-                return;
-            }
-            osal_printk("%s P3-Tree: adopt 0x%04X (nbrs=%d, not routable)\r\n",
-                        SLE_UART_CLIENT_LOG, remote_mesh_addr, nbr_count);
-            /* 收纳成功, 跳过旧 fallback, 直接进入连接流程 */
-        } else if (remote_reachable) {
-            /* 对方已可路由 → 无需直连, 节省 Client 槽位给树扩展 */
-            return;
-        } else {
-            /* 我也没入网 (nbr=0) 且对方地址比我小 → 旧 P3-Fallback */
-            static uint32_t s_p3_first_check_ms = 0;
-            static uint32_t s_last_nbr_sufficient_ms = 0;
-            uint32_t now_ms = osal_get_tick_ms();
-            if (s_p3_first_check_ms == 0) {
-                s_p3_first_check_ms = now_ms;
-                if (s_p3_first_check_ms == 0) s_p3_first_check_ms = 1;
-                s_last_nbr_sufficient_ms = now_ms;
-            }
-            uint32_t elapsed = now_ms - s_p3_first_check_ms;
-
-            if (nbr_count >= 3) {
-                s_last_nbr_sufficient_ms = now_ms;
-            }
-
-            bool startup_fallback = (elapsed >= MESH_P3_FALLBACK_TIMEOUT_MS && nbr_count < 2);
-            bool partition_fallback = (elapsed >= MESH_PARTITION_HEAL_TIMEOUT_MS &&
-                                       nbr_count < 3 &&
-                                       (now_ms - s_last_nbr_sufficient_ms) >= MESH_PARTITION_HEAL_TIMEOUT_MS);
-
-            if (!startup_fallback && !partition_fallback) {
-                return;  /* 正常模式: 跳过小地址 */
-            }
-            if (g_outgoing_pending || backoff_should_skip(seek_result_data->addr.addr)) {
-                return;
-            }
-            osal_printk("%s P3 fallback: connect to 0x%04X (nbrs=%d, %s, wait=%lus)\r\n",
-                        SLE_UART_CLIENT_LOG, remote_mesh_addr, nbr_count,
-                        partition_fallback ? "partition-heal" : "startup",
-                        (unsigned long)(elapsed / 1000));
+        /* 跟踪邻居充足的最近时间点 */
+        if (nbr_count >= 3) {
+            s_last_nbr_sufficient_ms = now_ms;
         }
-        } /* end else (non-gateway P3-Tree) */
+
+        /* 条件1: 启动初期邻居不足 */
+        bool startup_fallback = (elapsed >= MESH_P3_FALLBACK_TIMEOUT_MS && nbr_count < 2);
+        /* 条件2: 分区检测 — 邻居持续不足则尝试自愈 */
+        bool partition_fallback = (elapsed >= MESH_PARTITION_HEAL_TIMEOUT_MS &&
+                                   nbr_count < 3 &&
+                                   (now_ms - s_last_nbr_sufficient_ms) >= MESH_PARTITION_HEAL_TIMEOUT_MS);
+
+        if (!startup_fallback && !partition_fallback) {
+            return;  /* 正常模式: 跳过小地址 */
+        }
+        /* Fallback 激活, 但要先检查是否真的能发起连接,
+         * 避免在 outgoing_pending/backoff 期间反复打印日志 */
+        if (g_outgoing_pending || backoff_should_skip(seek_result_data->addr.addr)) {
+            return;  /* 当前无法连接, 静默跳过 */
+        }
+        /* 真正要连了才打印一次 */
+        osal_printk("%s P3 fallback: connect to 0x%04X (nbrs=%d, %s, wait=%lus)\r\n",
+                    SLE_UART_CLIENT_LOG, remote_mesh_addr, nbr_count,
+                    partition_fallback ? "partition-heal" : "startup",
+                    (unsigned long)(elapsed / 1000));
     }
 #endif
 
@@ -804,26 +738,14 @@ static void sle_uart_client_sample_seek_result_info_cbk(sle_seek_result_info_t *
     {
         mesh_backoff_entry_t *be = backoff_find(seek_result_data->addr.addr);
         if (be != NULL && be->fail_count >= MESH_BACKOFF_GIVEUP) {
-            /* Fix-Backoff: 冲突导致的 give-up 不完全重置 conflict_count。
-             * 原问题: conflict_count 归零后, 同一节点重新经历完整冲突循环 (4 次 × ~15s),
-             * 扫描仍可见 → 再次归零 → 无限循环。
-             * 修复: 冲突类 give-up 仅将 conflict_count 减半, 使下一轮冲突更快达到
-             * give-up 阈值, 最终 conflict_count 收敛到 3-4 后保持稳定停止尝试。
-             * 非冲突类 give-up (普通断开/发送失败) 完全重置, 保留原逻辑。 */
-            bool was_conflict_giveup = (be->conflict_count >= MESH_CONNID_CONFLICT_GIVEUP);
             osal_printk("%s backoff reset: scanned alive [%02x:%02x], was given up"
-                        " (conflicts=%d, type=%s)\r\n",
+                        " (conflicts=%d)\r\n",
                         SLE_UART_CLIENT_LOG,
                         seek_result_data->addr.addr[4],
                         seek_result_data->addr.addr[5],
-                        be->conflict_count,
-                        was_conflict_giveup ? "conflict" : "normal");
+                        be->conflict_count);
             be->fail_count = 0;
-            if (was_conflict_giveup) {
-                be->conflict_count = be->conflict_count / 2;  /* 保留一半冲突记忆 */
-            } else {
-                be->conflict_count = 0;
-            }
+            be->conflict_count = 0;
             be->next_retry_ms = 0;
             be->connecting = false;
         }
@@ -832,26 +754,19 @@ static void sle_uart_client_sample_seek_result_info_cbk(sle_seek_result_info_t *
         return;
     }
 
-    /* P9-Tree: 级联建树模式下的路由检查。
-     * 树中节点 (layer已知): 如果目标已可路由 (已在树中), 跳过。
-     *   仅连接未发现的节点, 避免浪费 Client 槽位。
-     * 非树节点 (layer=UNKNOWN): 保留旧 P9 逻辑 (nbr>=2 且可达则跳过)
-     * P22b: 使用去重后的唯一邻居数 */
+    /* P9: 当邻居足够且目标已可通过路由中继到达时, 跳过直连.
+     * 这避免了不必要的 outgoing 连接触发 SLE 协议栈的 conn_id 串台 bug,
+     * 从而防止假 disconnect 事件破坏既有连接的稳定性.
+     * 阈值从 2 提升到 3: 仅有 2 个邻居的节点仍应尝试建立更多直连,
+     * 以提供网络冗余度, 防止单点故障导致分裂后无法自愈.
+     * P22b: 使用去重后的唯一邻居数, 避免双向连接导致虚高计数 */
     {
-        if (g_my_layer != MESH_LAYER_UNKNOWN) {
-            /* 树模式: 无条件检查可达性. 已可路由 = 已在树中, 跳过 */
-            if (remote_mesh_addr != 0 &&
-                mesh_route_lookup(remote_mesh_addr) != MESH_ADDR_UNASSIGNED) {
+        uint8_t nbr_count = mesh_transport_get_unique_neighbor_count();
+        if (nbr_count >= 3 && remote_mesh_addr != 0) {
+            uint16_t relay_hop = mesh_route_lookup(remote_mesh_addr);
+            if (relay_hop != MESH_ADDR_UNASSIGNED) {
+                /* 目标已可经路由中继到达, 且邻居充足, 无需建立直连 */
                 return;
-            }
-        } else {
-            /* 非树模式: 旧 P9 逻辑 */
-            uint8_t nbr_count = mesh_transport_get_unique_neighbor_count();
-            if (nbr_count >= 2 && remote_mesh_addr != 0) {
-                uint16_t relay_hop = mesh_route_lookup(remote_mesh_addr);
-                if (relay_hop != MESH_ADDR_UNASSIGNED) {
-                    return;
-                }
             }
         }
     }
@@ -1444,12 +1359,10 @@ static void sle_uart_client_sample_write_cfm_cb(uint8_t client_id, uint16_t conn
                         SLE_UART_CLIENT_LOG, conn_id, entry->send_fail_count);
         }
     } else {
-        /* 异步写确认成功 → 重置失败计数 + 更新活跃时间
-         * 这是 CLIENT 连接真正确认数据到达对端的唯一可靠信号 */
+        /* 写确认成功 → 重置 */
         mesh_conn_entry_t *entry = mesh_transport_find_by_conn_id(conn_id);
         if (entry != NULL) {
             entry->send_fail_count = 0;
-            entry->last_active_ms = osal_get_tick_ms();
         }
     }
 }

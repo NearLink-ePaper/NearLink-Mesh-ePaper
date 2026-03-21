@@ -73,48 +73,12 @@ static img_rx_info_t s_info;                /**< 接收会话上下文 */
 static uint16_t s_mcast_targets[MESH_MCAST_MAX_TARGETS]; /**< 组播目标地址列表 */
 static uint8_t  s_mcast_count = 0;           /**< 当前组播目标数量，0=非组播/单播 */
 
-/* === F26-v2: 组播完成记忆 ================================================
- *  记录最近一次成功完成的 MCAST 传输的身份信息 (gw_addr + total_bytes)。
- *  当网关因等待某个慢节点而执行 F23 全量重发时，已完成的节点
- *  收到重发的 MCAST_START 后不应重新接收并刷屏。
- *  冷却期 120s，足以覆盖网关最多 3 轮全量重发 (~90s)。
- * ====================================================================== */
-static uint16_t s_mcast_done_gw   = 0;       /**< 最近完成的 MCAST 网关地址 */
-static uint16_t s_mcast_done_size = 0;       /**< 最近完成的 MCAST total_bytes */
-static uint32_t s_mcast_done_tick = 0;       /**< 完成时刻 (ms tick) */
-static uint8_t  s_mcast_done_session = 0;    /**< 最近完成的 MCAST session_id */
-static uint8_t  s_mcast_cur_session  = 0;    /**< 当前 MCAST 的 session_id */
-#define MCAST_DONE_COOLDOWN_MS  120000       /**< MCAST 完成后的冷却期 (120s) */
-
-/* === v4: PULL 邻居补包 ===================================================
- *  MCAST END 阶段，若缺包数 <= PULL_MAX_MISSING，先向邻居广播 PULL_REQ,
- *  邻居已完成且持有相同图片数据时回复 PULL_RESP 补包。
- *  超时或重试耗尽后 fallback 到网关 MISSING 通道。
- * ====================================================================== */
-#define PULL_MAX_MISSING        10    /**< 触发 PULL 的最大缺包数 */
-#define PULL_TIMEOUT_MS         3000  /**< 单次 PULL 等待超时 (ms) */
-#define PULL_MAX_RETRY          2     /**< PULL 最大重试次数 */
-#define PULL_RESP_MAX_PER_REQ   5     /**< 单次 PULL_REQ 最多响应包数 (防洪) */
-
-static bool     s_pull_active     = false; /**< PULL 阶段是否激活 */
-static uint32_t s_pull_start_tick = 0;     /**< 当前 PULL 轮次开始时刻 */
-static uint8_t  s_pull_retry      = 0;     /**< 已经尝试的 PULL 轮次 */
-static uint16_t s_pull_expected_crc = 0;   /**< 缓存 END 报文中的 expected_crc */
-
-/* CHKPT_ACK 0xFFFE 限流：冷却期内最多回复一次 */
-static uint32_t s_chkpt_done_reply_tick = 0;
-#define CHKPT_DONE_REPLY_INTERVAL_MS  5000  /**< 已完成节点 CHKPT_ACK 最小间隔 */
-
-/* 前向声明 */
-static bool pull_check_complete(void);
-
 /* === 外部依赖 ============================================================
  *  mesh_send() 由 mesh 组网模块提供，用于向指定 mesh 地址发送原始数据。
  *  此处使用 extern 前向声明而非头文件引入，因为 mesh 模块头文件可能
  *  存在循环依赖。
  * ====================================================================== */
 extern errcode_t mesh_send(uint16_t dst_addr, const uint8_t *data, uint16_t len);
-extern errcode_t mesh_broadcast(const uint8_t *data, uint16_t len);
 
 /* === CRC16-CCITT 校验 ====================================================
  *  用于验证完整图片数据的正确性。
@@ -389,7 +353,6 @@ static void handle_start(uint16_t src_addr, const uint8_t *data, uint16_t len)
     s_info.start_tick  = osal_get_tick_ms();
     s_info.retry_round = 0;
     s_info.last_missing_cnt = pkt;
-    s_pull_active = false;
 }
 
 /**
@@ -468,35 +431,15 @@ static void handle_data(uint16_t src_addr, const uint8_t *data, uint16_t len)
 static void handle_checkpoint(uint16_t src_addr, const uint8_t *data, uint16_t len)
 {
     if (s_info.state != IMG_STATE_RECEIVING) {
-        /* P21: 回复特殊 CHKPT_ACK 通知网关本节点未在接收状态。
-         * rx=0xFFFE: 节点已完成 (冷却期), 网关应标记为成功
-         * rx=0xFFFF: 节点未参与 (未收到 START), 网关可标记为失败
-         * 限流: 冷却期内最多每 5s 回复一次, 避免全量重发时 0xFFFE 洪泛 */
+        /* P21: 回复特殊 CHKPT_ACK (rx=0xFFFF) 通知网关本节点未在接收状态，
+         * 可能是 START 丢包。网关收到后会立即重发 START，而非被动等 CHKPT 超时 */
+        osal_printk("%s CHKPT: not receiving, reply NOT_RX to 0x%04X\r\n", IMG_LOG, src_addr);
         if (len >= 2) {
-            uint32_t now = osal_get_tick_ms();
-            if (s_chkpt_done_reply_tick != 0 &&
-                (now - s_chkpt_done_reply_tick) < CHKPT_DONE_REPLY_INTERVAL_MS) {
-                return;  /* 限流: 距上次回复不足 5s, 静默丢弃 */
-            }
-            s_chkpt_done_reply_tick = now;
             uint8_t resp[4];
             resp[0] = IMG_CMD_CHKPT_ACK;
             resp[1] = data[1];  /* seg_id echo */
-            if (s_mcast_done_gw == src_addr &&
-                s_mcast_done_session != 0 &&
-                s_mcast_done_session == s_mcast_cur_session) {
-                /* O16: 同 session 内已完成 → 始终回复 0xFFFE, 不受冷却期时间限制 */
-                resp[2] = 0xFF;
-                resp[3] = 0xFE;
-                osal_printk("%s CHKPT: done+cooldown, reply DONE_RX to 0x%04X\r\n",
-                            IMG_LOG, src_addr);
-            } else {
-                /* 未在接收状态 (可能从未收到 START) → 0xFFFF */
-                resp[2] = 0xFF;
-                resp[3] = 0xFF;
-                osal_printk("%s CHKPT: not receiving, reply NOT_RX to 0x%04X\r\n",
-                            IMG_LOG, src_addr);
-            }
+            resp[2] = 0xFF;
+            resp[3] = 0xFF;     /* 0xFFFF = 未在接收状态 */
             mesh_send(src_addr, resp, 4);
         }
         return;
@@ -514,178 +457,18 @@ static void handle_checkpoint(uint16_t src_addr, const uint8_t *data, uint16_t l
     (void)src_addr;
 }
 
-/* === v4: PULL 邻居补包处理函数 ============================================ */
-
-/**
- * @brief  广播 PULL_REQ 请求邻居补包
- * @note   格式: [0x0B, GW_HI, GW_LO, miss_bitmap[25]] = 28 bytes
- */
-static void send_pull_req(void)
-{
-    uint8_t msg[3 + IMG_BITMAP_BYTES];
-    msg[0] = IMG_CMD_PULL_REQ;
-    msg[1] = (s_info.gw_addr >> 8) & 0xFF;
-    msg[2] = s_info.gw_addr & 0xFF;
-
-    /* 构造缺包位图 (bit=1 表示缺失) */
-    uint8_t miss_bitmap[IMG_BITMAP_BYTES];
-    BITMAP_CLR_ALL(miss_bitmap, IMG_BITMAP_BYTES);
-    uint16_t miss_cnt = 0;
-    for (uint16_t seq = 0; seq < s_info.pkt_count; seq++) {
-        if (!BITMAP_GET(s_info.rx_bitmap, seq)) {
-            miss_bitmap[seq >> 3] |= (1 << (seq & 7));
-            miss_cnt++;
-        }
-    }
-    (void)memcpy_s(&msg[3], IMG_BITMAP_BYTES, miss_bitmap, IMG_BITMAP_BYTES);
-    mesh_broadcast(msg, 3 + IMG_BITMAP_BYTES);
-    osal_printk("%s PULL_REQ broadcast: %d missing, retry=%d\r\n",
-                IMG_LOG, miss_cnt, s_pull_retry);
-}
-
-/**
- * @brief  处理 IMG_CMD_PULL_REQ (0x0B) —— 邻居发来的补包请求
- * @param  src_addr  请求方 mesh 地址
- * @param  data      [0x0B, gw_hi, gw_lo, miss_bitmap[25]]
- * @param  len       报文长度 (至少 3 + IMG_BITMAP_BYTES)
- *
- * @note   只有当本节点已 DONE 且 gw_addr 匹配时才响应。
- *         从 s_img_buf 中读取数据组帧 PULL_RESP 发回请求方。
- */
-static void handle_pull_req(uint16_t src_addr, const uint8_t *data, uint16_t len)
-{
-    if (len < 3 + IMG_BITMAP_BYTES) return;
-    if (s_info.state != IMG_STATE_DONE) return;
-
-    uint16_t req_gw = ((uint16_t)data[1] << 8) | data[2];
-    if (req_gw != s_info.gw_addr) return;  /* 不同传输会话, 忽略 */
-
-    const uint8_t *miss_bm = &data[3];
-    uint8_t sent = 0;
-
-    for (uint16_t seq = 0; seq < s_info.pkt_count && sent < PULL_RESP_MAX_PER_REQ; seq++) {
-        if (!((miss_bm[seq >> 3] >> (seq & 7)) & 1)) continue;  /* 对方已有 */
-        if (!BITMAP_GET(s_info.rx_bitmap, seq)) continue;       /* 我也没有 */
-
-        /* 从 s_img_buf 读取该 seq 的数据 */
-        uint32_t offset = (uint32_t)seq * IMG_PKT_PAYLOAD;
-        uint16_t data_len = IMG_PKT_PAYLOAD;
-        if (offset + data_len > s_info.total_bytes) {
-            data_len = s_info.total_bytes - (uint16_t)offset;
-        }
-
-        /* 组帧: [0x0C, seq_hi, seq_lo, len_hi, len_lo, payload...] */
-        uint8_t hdr[5];
-        hdr[0] = IMG_CMD_PULL_RESP;
-        hdr[1] = (seq >> 8) & 0xFF;
-        hdr[2] = seq & 0xFF;
-        hdr[3] = (data_len >> 8) & 0xFF;
-        hdr[4] = data_len & 0xFF;
-
-        /* 需要拼接 header + payload, 用栈上缓冲区 */
-        uint8_t pkt[5 + IMG_PKT_PAYLOAD];
-        (void)memcpy_s(pkt, sizeof(pkt), hdr, 5);
-        (void)memcpy_s(&pkt[5], sizeof(pkt) - 5, &s_img_buf[offset], data_len);
-        mesh_send(src_addr, pkt, 5 + data_len);
-        sent++;
-    }
-
-    if (sent > 0) {
-        osal_printk("%s PULL_RESP: sent %d pkts to 0x%04X\r\n",
-                    IMG_LOG, sent, src_addr);
-    }
-}
-
-/**
- * @brief  处理 IMG_CMD_PULL_RESP (0x0C) —— 邻居发来的补包数据
- * @param  src_addr  发送方邻居 mesh 地址
- * @param  data      [0x0C, seq_hi, seq_lo, len_hi, len_lo, payload...]
- * @param  len       报文长度
- *
- * @note   格式与 DATA (0x05) 相同，只是 cmd 不同。写入 s_img_buf 并更新位图。
- */
-static void handle_pull_resp(uint16_t src_addr, const uint8_t *data, uint16_t len)
-{
-    if (s_info.state != IMG_STATE_RECEIVING) return;
-    if (!s_pull_active) return;
-    if (len < 5) return;
-
-    uint16_t seq      = ((uint16_t)data[1] << 8) | data[2];
-    uint16_t data_len = ((uint16_t)data[3] << 8) | data[4];
-    const uint8_t *payload = &data[5];
-
-    if ((uint16_t)(5 + data_len) > len) return;
-    if (seq >= s_info.pkt_count) return;
-
-    uint32_t offset = (uint32_t)seq * IMG_PKT_PAYLOAD;
-    if (offset + data_len > s_info.total_bytes) return;
-
-    (void)memcpy_s(&s_img_buf[offset], IMG_RX_BUF_SIZE - offset, payload, data_len);
-
-    if (!BITMAP_GET(s_info.rx_bitmap, seq)) {
-        BITMAP_SET(s_info.rx_bitmap, seq);
-        s_info.rx_count++;
-        osal_printk("%s PULL_RESP: seq=%d from 0x%04X, rx=%d/%d\r\n",
-                    IMG_LOG, seq, src_addr, s_info.rx_count, s_info.pkt_count);
-    }
-
-    /* PULL 阶段收到数据, 刷新超时 */
-    s_pull_start_tick = osal_get_tick_ms();
-
-    /* 即时检查: 如果最后一个缺包刚补齐, 立即完成 */
-    (void)pull_check_complete();
-}
-
-/**
- * @brief  PULL 完成检查: 如果所有缺包已补齐, 执行 CRC 校验并完成
- * @return true=已完成(DONE/ERROR), false=仍有缺包
- */
-static bool pull_check_complete(void)
-{
-    if (s_info.rx_count < s_info.pkt_count) return false;
-
-    s_pull_active = false;
-    uint16_t actual_crc = crc16_ccitt(s_img_buf, s_info.total_bytes);
-    osal_printk("%s PULL complete! crc expect=0x%04X actual=0x%04X\r\n",
-                IMG_LOG, s_pull_expected_crc, actual_crc);
-
-    if (actual_crc != s_pull_expected_crc) {
-        osal_printk("%s PULL: CRC MISMATCH!\r\n", IMG_LOG);
-        s_info.state = IMG_STATE_ERROR;
-        send_result(s_info.gw_addr, IMG_RESULT_CRC_ERR);
-        return true;
-    }
-
-    send_result(s_info.gw_addr, IMG_RESULT_OK);
-    if (s_mcast_count > 0) {
-        s_mcast_done_gw      = s_info.gw_addr;
-        s_mcast_done_size    = s_info.total_bytes;
-        s_mcast_done_tick    = osal_get_tick_ms();
-        s_mcast_done_session = s_mcast_cur_session;
-    }
-    if (s_info.mode == IMG_MODE_RLE) {
-        if (!rle_decompress_image()) {
-            s_info.state = IMG_STATE_ERROR;
-            return true;
-        }
-    }
-    s_info.state = IMG_STATE_DONE;
-    osal_printk("%s DONE (via PULL): %dx%d %dB\r\n",
-                IMG_LOG, s_info.width, s_info.height, s_info.total_bytes);
-    return true;
-}
-
 /**
  * @brief  处理 IMG_CMD_END (0x06) —— 传输结束命令
  * @param  src_addr  发送方 mesh 地址
  * @param  data      完整报文: [0x06, crc_hi, crc_lo]
  * @param  len       报文长度（至少 3 字节）
  *
- * @note   v4 流程：
- *         1. 位图检查缺包数；
- *         2. 若缺包 <= PULL_MAX_MISSING → 进入 PULL 邻居补包阶段；
- *         3. 若缺包 > PULL_MAX_MISSING → 发送 MISSING 给网关（原流程）；
- *         4. 若全部收齐 → CRC 校验 → DONE / ERROR。
+ * @note   处理流程：
+ *         1. 位图检查缺包 → 若有缺包则发送 MISSING 位图并等待补包；
+ *         2. 补包轮次 +1，若超过 IMG_MAX_RETRY_ROUNDS 则放弃并报错；
+ *         3. 若全部收齐 → 计算 CRC16 并与 expected_crc 比对；
+ *         4. CRC 匹配 → 状态迁移至 DONE，上层可读取缓冲区刷屏；
+ *         5. CRC 不匹配 → 状态迁移至 ERROR，上报 CRC_ERR。
  */
 static void handle_end(uint16_t src_addr, const uint8_t *data, uint16_t len)
 {
@@ -700,29 +483,11 @@ static void handle_end(uint16_t src_addr, const uint8_t *data, uint16_t len)
     osal_printk("%s END: rx=%d/%d round=%d\r\n",
                 IMG_LOG, s_info.rx_count, s_info.pkt_count, s_info.retry_round);
 
-    /* ── 位图检查缺包 ── */
-    uint16_t missing = 0;
-    for (uint16_t seq = 0; seq < s_info.pkt_count; seq++) {
-        if (!BITMAP_GET(s_info.rx_bitmap, seq)) missing++;
-    }
+    /* ── 位图检查缺包 ──
+     * 先上报缺包位图，网关据此重传后会再次发送 END */
+    uint16_t missing = send_missing_bitmap(s_info.gw_addr);
 
     if (missing > 0) {
-        /* v4: 缺包较少时先尝试 PULL 邻居补包 (仅首轮 END) */
-        if (missing <= PULL_MAX_MISSING && s_info.retry_round == 0 &&
-            s_mcast_count > 0 && !s_pull_active) {
-            s_pull_active       = true;
-            s_pull_retry        = 0;
-            s_pull_expected_crc = expected_crc;
-            s_pull_start_tick   = osal_get_tick_ms();
-            send_pull_req();
-            s_info.start_tick = osal_get_tick_ms();  /* 防超时 */
-            osal_printk("%s END: %d missing <= %d, enter PULL phase\r\n",
-                        IMG_LOG, missing, PULL_MAX_MISSING);
-            return;  /* 等待 PULL_RESP 或超时 */
-        }
-
-        /* 常规路径: 向网关发送 MISSING 位图 */
-        (void)send_missing_bitmap(s_info.gw_addr);
         s_info.retry_round++;
         s_info.last_missing_cnt = missing;
         s_info.start_tick = osal_get_tick_ms();
@@ -754,14 +519,6 @@ static void handle_end(uint16_t src_addr, const uint8_t *data, uint16_t len)
 
     /* 先发送 RESULT 告知网关 CRC 通过 (不设 DONE, 等后处理完成) */
     send_result(s_info.gw_addr, IMG_RESULT_OK);
-
-    /* F26-v2: 记录完成的 MCAST 身份，防止 F23 全量重发导致重复刷屏 */
-    if (s_mcast_count > 0) {
-        s_mcast_done_gw      = s_info.gw_addr;
-        s_mcast_done_size    = s_info.total_bytes;
-        s_mcast_done_tick    = osal_get_tick_ms();
-        s_mcast_done_session = s_mcast_cur_session;
-    }
 
     /* ── 后处理: 根据 mode 做解压/解码 ── */
     if (s_info.mode == IMG_MODE_RLE) {
@@ -876,12 +633,10 @@ static void handle_mcast_start(uint16_t src_addr, const uint8_t *data, uint16_t 
     uint16_t height = ((uint16_t)data[off + 6] << 8) | data[off + 7];
     uint8_t  mode   = data[off + 8];
     uint8_t  xfer   = (len > off + 9) ? data[off + 9] : IMG_XFER_FAST;
-    /* v4: session_id 附在帧尾 (off+10), 用于区分新传输 vs F23 同会话重发 */
-    uint8_t  session_id = (len > off + 10) ? data[off + 10] : 0;
 
-    osal_printk("%s MCAST accepted: %dx%d total=%dB pkt=%d mode=%d xfer=%s sid=%d from gw=0x%04X\r\n",
+    osal_printk("%s MCAST accepted: %dx%d total=%dB pkt=%d mode=%d xfer=%s from gw=0x%04X\r\n",
                 IMG_LOG, width, height, total, pkt, mode,
-                (xfer == IMG_XFER_ACK) ? "ACK" : "FAST", session_id, src_addr);
+                (xfer == IMG_XFER_ACK) ? "ACK" : "FAST", src_addr);
 
     if (total > IMG_RX_BUF_SIZE) {
         osal_printk("%s MCAST_START: total %d > buf %d, OOM\r\n", IMG_LOG, total, IMG_RX_BUF_SIZE);
@@ -891,37 +646,14 @@ static void handle_mcast_start(uint16_t src_addr, const uint8_t *data, uint16_t 
 
     /* F26: 防止重复 MCAST_START 广播清空已接收数据
      * 组播 START 通过 mesh_broadcast 发送，可能经多条路径到达同一节点，
-     * 导致同一 START 被 handle 两次。若已在接收同一传输，则跳过重初始化。 */
+     * 导致同一 START 被 handle 两次。若已在接收同一传输，则跳过重初始化。
+     * 注: F23 重试时节点通常已进入 DONE/ERROR 状态，不会命中此检查。 */
     if (s_info.state == IMG_STATE_RECEIVING &&
         s_info.gw_addr == src_addr &&
         s_info.total_bytes == total) {
         osal_printk("%s MCAST_START: dup (already receiving from 0x%04X), ignored\r\n",
                     IMG_LOG, src_addr);
         return;
-    }
-
-    /* F26-v2: 已完成的 MCAST 不应被 F23 全量重发再次触发
-     * 网关等待慢节点时会重发 MCAST_START, 但已完成的节点此时已 IDLE,
-     * 若不拦截则会重新接收整个图片并再次刷屏。
-     * v4: 使用 session_id 区分同会话重发(应拒绝) vs 新传输(应接受)。
-     * session_id == 0 表示旧版网关（无 session_id），fallback 到 gw+size 匹配。 */
-    if (s_mcast_done_gw == src_addr &&
-        s_mcast_done_tick != 0 &&
-        (osal_get_tick_ms() - s_mcast_done_tick) < MCAST_DONE_COOLDOWN_MS) {
-        /* 有 session_id 时: 仅同 session 才拒绝 (F23 重发); 不同 session = 新传输 */
-        bool should_block;
-        if (session_id != 0 && s_mcast_done_session != 0) {
-            should_block = (session_id == s_mcast_done_session);
-        } else {
-            /* 旧版兼容: fallback 到 gw+size 匹配 */
-            should_block = (s_mcast_done_size == total);
-        }
-        if (should_block) {
-            osal_printk("%s MCAST_START: same session(sid=%d) from 0x%04X, cooldown active, ignored\r\n",
-                        IMG_LOG, session_id, src_addr);
-            send_result(src_addr, IMG_RESULT_OK);
-            return;
-        }
     }
 
     /* 初始化接收上下文（与普通 START 完全相同） */
@@ -942,8 +674,6 @@ static void handle_mcast_start(uint16_t src_addr, const uint8_t *data, uint16_t 
     s_info.start_tick  = osal_get_tick_ms();
     s_info.retry_round = 0;
     s_info.last_missing_cnt = pkt;
-    s_pull_active = false;
-    s_mcast_cur_session = session_id;
 }
 
 /* === 公共接口 ============================================================
@@ -995,12 +725,6 @@ bool image_receiver_on_data(uint16_t src_addr, const uint8_t *data, uint16_t len
         case IMG_CMD_MCAST_START:
             handle_mcast_start(src_addr, data, len);
             return true;
-        case IMG_CMD_PULL_REQ:
-            handle_pull_req(src_addr, data, len);
-            return true;
-        case IMG_CMD_PULL_RESP:
-            handle_pull_resp(src_addr, data, len);
-            return true;
         default:
             return false;
     }
@@ -1037,33 +761,6 @@ void image_receiver_tick(void)
     if (s_info.state != IMG_STATE_RECEIVING) return;
 
     uint32_t now = osal_get_tick_ms();
-
-    /* ── v4: PULL 阶段超时处理 ── */
-    if (s_pull_active) {
-        /* 先检查是否已补齐 */
-        if (pull_check_complete()) return;
-
-        uint32_t pull_elapsed = now - s_pull_start_tick;
-        if (pull_elapsed >= PULL_TIMEOUT_MS) {
-            s_pull_retry++;
-            if (s_pull_retry < PULL_MAX_RETRY) {
-                /* 重试: 再广播一次 PULL_REQ */
-                s_pull_start_tick = now;
-                send_pull_req();
-                osal_printk("%s PULL timeout, retry %d/%d\r\n",
-                            IMG_LOG, s_pull_retry, PULL_MAX_RETRY);
-            } else {
-                /* PULL 耗尽, fallback 到网关 MISSING */
-                s_pull_active = false;
-                osal_printk("%s PULL exhausted, fallback to gateway MISSING\r\n", IMG_LOG);
-                (void)send_missing_bitmap(s_info.gw_addr);
-                s_info.retry_round++;
-                s_info.start_tick = now;
-            }
-        }
-        return;  /* PULL 激活期间不检查常规超时 */
-    }
-
     uint32_t elapsed = now - s_info.start_tick;
 
     if (elapsed > IMG_RX_TIMEOUT_MS) {
@@ -1109,7 +806,6 @@ void image_receiver_reset(void)
     s_info.rx_count = 0;
     s_info.result_retries = 0;
     s_mcast_count = 0;
-    s_pull_active = false;
     osal_printk("%s reset → IDLE\r\n", IMG_LOG);
 }
 

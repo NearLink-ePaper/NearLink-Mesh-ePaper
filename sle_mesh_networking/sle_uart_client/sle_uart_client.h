@@ -130,11 +130,6 @@ void sle_uart_client_on_server_neighbor(const sle_addr_t *addr);
  */
 void sle_uart_client_reconnect_cleanup(void);
 
-/**
- * @brief 清空退避表 (GW 进入 Client-only 模式时调用)
- */
-void sle_uart_client_clear_backoff(void);
-
 #endif /* CONFIG_SAMPLE_SUPPORT_SLE_MESH */
 
 #endif

@@ -9,7 +9,7 @@
  *     - 节点寻址 (手动/自动)
  *     - SLE 连接管理 (Server/Client 角色、并发数、白名单)
  *     - 定时器周期 (HELLO、扫描、路由超时、僵尸检测)
- *     - DV 主动路由协议 (路由维护、生命周期、去重缓存)
+ *     - AODV 路由协议 (RREQ 重试、路由生命周期、去重缓存)
  *     - 转发层 (去重、限速、待发送队列)
  *     - SLE 射频参数 (MTU、连接间隔、广播间隔、Turbo 模式)
  *     - 流控引擎 (FC 大包负载)
@@ -17,7 +17,7 @@
  *
  *   调参总体原则：
  *     1. 网络规模越大，HELLO/扫描间隔可适当加大以降低广播风暴；
- *     2. 跳数越多，路由超时应适当延长；
+ *     2. 跳数越多，路由超时/RREQ 超时应适当延长；
  *     3. 实时性要求越高（如图片传输），可缩短 HELLO 间隔并启用 Turbo 模式；
  *     4. 修改参数后建议先在 2~3 节点小规模验证，再逐步扩展。
  *
@@ -26,7 +26,7 @@
  *
  * History:
  * 2026-02-07, Create file.
- * 2026-02-08, P2: Add DV routing parameters.
+ * 2026-02-08, P2: Add AODV routing parameters.
  */
 
 #ifndef MESH_CONFIG_H
@@ -214,11 +214,6 @@ extern uint16_t g_mesh_node_addr;
  * ============================================================ */
 #define MESH_SERVER_NOTIFY_DELAY_MS   3000   /* Server 连接建立后的 notify 静默期 (ms) */
 #define MESH_SERVER_ONEWAY_TIMEOUT_MS 20000  /* Server 连接单向检测超时 (ms) */
-#define MESH_WAITID_TIMEOUT_MS        8000   /* WAIT_ID 阶段超时 (ms):
-                                              * HELLO 应在连接后 3~5s 内到达。
-                                              * 8s 远大于正常 RTT, 超过说明 CLIENT 已断开或 P8-B 冲突。
-                                              * 旧值 20s (复用 ONEWAY) 导致 SERVER 槽位被僵尸占满 ~25s,
-                                              * 造成 zombie→reconnect 死循环和内存泄漏。*/
 
 /* ============================================================
  *  P11: exchange_info (MTU 交换) 重试机制
@@ -281,9 +276,8 @@ extern uint16_t g_mesh_node_addr;
  *       永久黑名单会导致长时间运行后网络分裂无法自愈。
  * ============================================================ */
 #define MESH_OUTGOING_SAFE_CLIENT_LIMIT  4     /* 活跃 Client 连接 ≥ 此值时暂停新的 outgoing 连接 */
-#define MESH_CONNID_CONFLICT_BACKOFF_MULT 2    /* conn_id 冲突退避乘数 (与普通失败一致, 避免过度退避) */
-#define MESH_CONNID_CONFLICT_GIVEUP      4     /* 连续冲突 N 次后暂时放弃。降至 4 (5+10+20+40=75s):
-                                              * 配合 WAITID 8s 快速释放, 避免节点长期卡在冲突重试 */
+#define MESH_CONNID_CONFLICT_BACKOFF_MULT 4    /* conn_id 冲突退避乘数 (普通失败用 ×2) */
+#define MESH_CONNID_CONFLICT_GIVEUP      3     /* 连续冲突 N 次后永久放弃向该目标发起 outgoing */
 
 /* ============================================================
  *  转发层参数
@@ -296,15 +290,21 @@ extern uint16_t g_mesh_node_addr;
                                               * 注意: mesh_forward.c 中索引变量需为 uint16_t（>255）。
                                               * 建议范围: 64 ~ 256 */
 
-#define MESH_ROUTE_TABLE_SIZE       128      /* 路由表最大条目数。
+#define MESH_ROUTE_TABLE_SIZE       128      /* AODV 路由表最大条目数。
                                               * 必须 ≥ 网络中可达节点总数，否则新路由会淘汰旧路由。
-                                              * 128 条支持 64 节点网络。建议范围: 32 ~ 128 */
+                                              * 128 条支持 64 节点网络（双向路由需 2×）。建议范围: 32 ~ 128 */
+
+#define MESH_PENDING_QUEUE_SIZE     8        /* 待发送队列大小（条目数）。
+                                              * 当目标节点的路由未知时，帧暂存于此队列，
+                                              * 同时发起 RREQ 请求。RREP 返回后自动出队发送。
+                                              * 超过 MESH_PENDING_TTL_MS 仍未获得路由则丢弃。
+                                              * 建议范围: 4 ~ 16 */
 
 /* ============================================================
  *  广播帧流量控制
  *
  *  防止广播风暴：在 MESH_FLOOD_WINDOW_MS 时间窗口内，单个节点
- *  最多转发/生成 MESH_FLOOD_RATE_LIMIT 个广播帧（含 HELLO、
+ *  最多转发/生成 MESH_FLOOD_RATE_LIMIT 个广播帧（含 HELLO、RREQ、
  *  用户广播）。超过限额的帧将被静默丢弃。
  *
  *  MESH_FORWARD_DELAY_MS: 转发每帧前的微延迟，错开多节点同时转发
@@ -316,22 +316,62 @@ extern uint16_t g_mesh_node_addr;
 #define MESH_FLOOD_RATE_LIMIT       20       /* 广播限速：窗口期内最大广播帧数。建议范围: 10 ~ 50 */
 #define MESH_FLOOD_WINDOW_MS        1000     /* 广播限速窗口（ms）。建议范围: 500 ~ 2000 */
 #define MESH_FORWARD_DELAY_MS       5        /* 转发前微延迟（ms），用于错开射频碰撞。建议范围: 0 ~ 20 */
-#define MESH_HELLO_MAX_NEIGHBORS    20       /* HELLO-DV 帧最大路由条目数。建议范围: 10 ~ 30 */
+#define MESH_HELLO_MAX_NEIGHBORS    20       /* HELLO 帧最大邻居列表长度。建议范围: 10 ~ 30 */
 
 /* ============================================================
- *  DV (Distance Vector) 主动路由参数
+ *  待发送队列 TTL
  *
- *  实现位于 mesh_route.c，基于 HELLO-DV 主动路由：
- *    - 每个 HELLO 帧携带本节点已知路由的距离向量摘要
- *    - 邻居收到后自动更新路由表，无需 RREQ/RREP 握手
- *    - 路由条目在 MESH_DV_ROUTE_EXPIRE_MULT × MESH_HELLO_INTERVAL_MS
- *      内未被 DV 刷新则自动过期
- *    - 链路断裂时直接删除相关路由，由下一轮 HELLO 传播变化
+ *  MESH_PENDING_TTL_MS: 帧在待发送队列中等待路由发现的最长时间。
+ *  超时后帧被丢弃。该值应 > MESH_AODV_RREQ_TIMEOUT_MS，
+ *  以确保至少一轮 RREQ 有机会完成。建议范围: 3000 ~ 10000ms
  * ============================================================ */
-#define MESH_DV_ROUTE_EXPIRE_MULT   4        /* DV 路由过期倍数。
-                                              * 路由生存时间 = 该值 × MESH_HELLO_INTERVAL_MS。
-                                              * 4 × 5000ms = 20s，即 4 个 HELLO 周期未刷新则过期。
-                                              * 建议范围: 3 ~ 6 */
+#define MESH_PENDING_TTL_MS         5000     /* 待发送队列条目超时 (ms) */
+
+/* ============================================================
+ *  AODV (Ad-hoc On-demand Distance Vector) 路由协议参数
+ *
+ *  实现位于 mesh_route.c，是简化版 AODV：
+ *    - 支持 RREQ / RREP / RERR 三种路由消息
+ *    - RREQ 使用洪泛（全网广播）发现路由
+ *    - RREP 沿反向路径单播回源
+ *    - RERR 在链路断裂时通知受影响节点
+ *    - 序列号机制保证路由新鲜度
+ *
+ *  调参关系：
+ *    RREQ_TIMEOUT_MS 应 > 最大跳数 × 单跳平均延迟 × 2 (来回)
+ *    ROUTE_LIFETIME_MS 控制路由的被动老化，ACTIVE_TIMEOUT_MS 控制
+ *    活跃使用的路由额外续命时间。
+ * ============================================================ */
+#define MESH_AODV_RREQ_RETRIES       3       /* RREQ 最大重试次数。每次超时后重新洪泛。
+                                              * 增大可提高多跳路径发现概率，但增加广播流量。
+                                              * 建议范围: 2 ~ 5 */
+
+#define MESH_AODV_RREQ_TIMEOUT_MS    4000    /* 单次 RREQ 等待 RREP 的超时时间 (ms)。
+                                              * 超时未收到 RREP 则触发重试。
+                                              * 3-hop 网络建议 ≥4000ms，更多跳数适当增大。
+                                              * 建议范围: 2000 ~ 10000ms */
+
+#define MESH_AODV_ROUTE_LIFETIME_MS  60000   /* AODV 路由条目生命周期 (ms)。
+                                              * 无数据流经的路由在此时间后被自动删除。
+                                              * 建议范围: 30000 ~ 120000ms */
+
+#define MESH_AODV_ACTIVE_TIMEOUT_MS  10000   /* 活跃路由额外续命时间 (ms)。
+                                              * 数据帧经过某条路由时，该路由的过期时间延长此值。
+                                              * 建议范围: 5000 ~ 30000ms */
+
+#define MESH_AODV_RREQ_CACHE_SIZE    64      /* RREQ 去重缓存大小（条目数）。
+                                              * 防止同一 RREQ 被重复处理/转发，每条记录
+                                              * (originator, rreq_id) 对。64 节点网络需更大缓存。
+                                              * 建议范围: 16 ~ 64 */
+
+#define MESH_AODV_RREQ_WAIT_SIZE     8       /* 同时等待 RREP 的 RREQ 最大并发数。
+                                              * 即同时向多个不同目标发起路由发现的上限。
+                                              * 增大到 8 支持更多并发路由发现。建议范围: 2 ~ 8 */
+
+#define MESH_AODV_RERR_MAX_DEST      16      /* 单个 RERR 帧最多携带的不可达目标数。
+                                              * 建议范围: 4 ~ 16 */
+
+#define MESH_AODV_SEQ_INIT           1       /* 节点启动时的初始路由序列号 */
 
 /* ============================================================
  *  SLE 射频连接参数
@@ -388,99 +428,6 @@ extern uint16_t g_mesh_node_addr;
 #define MESH_TURBO_OFF              0x00     /* Turbo 关闭命令 */
 
 /* ============================================================
- *  GW_CLAIM: 网关确认 + 拓扑收拢协议
- *
- *  手机连接某节点后, 该节点成为网关并广播 GW_CLAIM 控制帧。
- *  全网节点收到后:
- *    1. 记住网关地址 (g_known_gw_addr)
- *    2. 如果自己不是网关的直连邻居, 且 Server 槽被非网关节点占用,
- *       主动释放 Server 槽 (re-announce), 让网关有机会直连自己
- *    3. 网关自身进入"强连模式", P3/P9 全部放开, 用满 Client 槽
- *
- *  帧格式: [0xFC] [0x01] [GW_ADDR_HI] [GW_ADDR_LO]
- *  传播方式: 广播 (dst=0xFFFF, TTL=15), 冗余三发
- * ============================================================ */
-#define MESH_GW_CLAIM_MAGIC         0xFC     /* GW_CLAIM 控制帧前缀魔数 */
-#define MESH_GW_CLAIM_CMD           0x01     /* GW_CLAIM 命令码 */
-#define MESH_GW_RESET_CMD           0x02     /* GW_RESET: 网关断连通知, 全网恢复 Server-only */
-#define MESH_TREE_LOCK_DELAY_MS     7000     /* 连接建立后 7s 锁定拓扑, 不再变更连接 */
-#define MESH_GW_SERVER_TEARDOWN_DELAY_MS 2000 /* GW 手机连接后延迟断开 Server (ms) */
-#define MESH_TREE_CLIENT_DELAY_PER_LAYER_MS 15000 /* 每层节点启动 Client 的延迟 (ms).
-                                                   * L1=15s, L2=30s, L3=45s...
-                                                   * 确保上层先填满 Client 槽 */
-#define MESH_LAYER_UNKNOWN          0xFF     /* 层数未知 (未连入网关树) */
-#define MESH_LAYER_GW               0x00     /* 网关自身层数 */
-
-/**
- * @brief 全网已知的网关地址 (运行时变量)
- *
- * 收到 GW_CLAIM 后由各节点设置。初始值 0 表示尚未确定网关。
- * 网关自身也在发送 GW_CLAIM 时设置为自己的地址。
- * 手机断开时, 网关清除此变量。
- */
-extern uint16_t g_known_gw_addr;
-
-/**
- * @brief 最近一次 app 回调收到的帧的 hop_count (由转发层在调用前设置)
- */
-extern uint16_t g_last_rx_hop_count;
-
-/**
- * @brief 本节点在网关树中的层数
- *
- * GW = 0, 直连 GW 的节点 = 1, 以此类推。
- * 0xFF 表示未入网 (不可达网关)。
- * 从邻居的 HELLO 中学习: my_layer = min(邻居 layer) + 1。
- * GW 断开时清零为 0xFF。
- */
-extern uint8_t g_my_layer;
-
-/**
- * @brief GW Server 拆卸定时器 (osal_get_tick_ms)
- *
- * 手机连接后设置为 now + MESH_GW_SERVER_TEARDOWN_DELAY_MS。
- * 到期后主循环断开所有 Server 连接, 停止广播, 进入 Client-only 模式。
- * 这解决 H3863 SLE 栈 Server/Client conn_id 冲突问题:
- * Server conn_id=0 占用后 Client 也被分配 conn_id=0 导致连接必失败。
- */
-extern uint32_t g_gw_server_teardown_ms;
-
-/**
- * @brief GW 是否处于 Client-only 模式
- *
- * true 时 GW 不启动 SLE Server 广播, 仅使用 Client 连接。
- * 手机断开后清除, 恢复正常 Server+Client 模式。
- */
-extern bool g_gw_client_only_mode;
-
-/**
- * @brief Client 扫描激活时间戳 (osal_get_tick_ms)
- *
- * 0 = 未激活 (Server-only 模式, 不扫描).
- * 节点学习到自己的 layer 后设置为 now + layer * MESH_TREE_CLIENT_DELAY_PER_LAYER_MS.
- * 到期后主循环开始 Client 扫描, 主动连接其他节点的 Server.
- * 这实现“连上网关前不组网, 一层层往下填”的级联建树逻辑。
- */
-extern uint32_t g_client_activate_at_ms;
-
-/**
- * @brief 拓扑锁定标志
- *
- * true 时禁止一切拓扑变更操作 (扫描/P22/僵尸断连/层漂移等)。
- * Client 激活后经过 MESH_TREE_LOCK_DELAY_MS 自动置位。
- * 手机断开或网关丢失时清零, 全网恢复 Server-only。
- */
-extern bool g_tree_locked;
-
-/**
- * @brief 树父节点丢失标志 (由 mesh_transport 在 SERVER 断连时设置)
- *
- * g_tree_locked 为 true 时, SERVER 连接断开意味着树的父节点丢失,
- * 需要级联广播 GW_RESET 并恢复 Server-only 模式。
- */
-extern volatile bool g_tree_parent_lost;
-
-/* ============================================================
  *  OSAL 任务参数
  *
  *  MESH_TASK_STACK_SIZE: Mesh 主任务的栈大小 (字节)。
@@ -534,10 +481,7 @@ extern volatile bool g_tree_parent_lost;
  *        以释放槽位给跨分区连接使用
  * ============================================================ */
 #define MESH_P22C_HEAL_INTERVAL_MS      30000   /* P22c 分区自愈检查周期: 30 秒 */
-#define MESH_P22C_ISOLATION_THRESHOLD_MS 120000 /* P22c 孤立判定: 唯一邻居 ≤ 1 持续超过 120 秒。
-                                              * 旧值 60s 在 P8-B 冲突循环中过早触发,
-                                              * 切断健康的 SERVER 连接导致 全 网 分 裂。
-                                              * 120s 给 P8-B 退避+重连充足时间 (4 轮 ~75s) */
+#define MESH_P22C_ISOLATION_THRESHOLD_MS 60000  /* P22c 孤立判定: 唯一邻居 ≤ 1 持续超过 60 秒 */
 
 /* ============================================================
  *  拓扑查询（全网拓扑收集功能）
@@ -554,7 +498,7 @@ extern volatile bool g_tree_parent_lost;
  *  MESH_TOPO_MAX_NODES: 单次拓扑收集最多记录的节点数。
  *    超出容量的节点将被忽略。
  * ============================================================ */
-#define MESH_TOPO_COLLECT_TIMEOUT_MS   15000  /* 拓扑收集窗口 (ms)，5+ 跳网络最深节点可能需要 3-5s 响应 */
+#define MESH_TOPO_COLLECT_TIMEOUT_MS   8000   /* 拓扑收集窗口 (ms)，64 节点多跳网络需要更长收集时间 */
 #define MESH_TOPO_MAX_NODES            64     /* 最大收集节点数，支持 64 节点组网 */
 #define MESH_TOPO_MAGIC                0xFE   /* 拓扑协议帧前缀魔数 */
 #define MESH_TOPO_REQ                  0x01   /* 0xFE 0x01 = 拓扑请求（由 Gateway 广播） */

@@ -24,7 +24,7 @@
  *
  *          关键补丁说明（按编号索引，代码中以 P<N>/O<N> 标记）:
  *          - P1:  邻居 Mesh 地址仅从 HELLO 消息获取，首次锁定后拒绝覆写（防冲突）
- *          - P2:  连接断开时通知路由层触发链路断开处理（DV 路由失效清理）
+ *          - P2:  连接断开时通知路由层生成 RERR（路由错误），触发全网路由收敛
  *          - P3:  远距离弱信号直连 fallback 检测（路由表中为多跳但物理直连）
  *          - P4:  Server 端不从 SLE 连接地址推导 mesh_addr（客户端地址≠广播地址）
  *          - P6:  僵尸连接定期清理（RX 超时 / 发送连续失败 / 单向检测 三维判定）
@@ -55,7 +55,7 @@
  *
  * History: \n
  * 2026-02-07, 创建文件。 \n
- * 2026-02-08, P2: 断开回调中增加路由层链路断开通知。 \n
+ * 2026-02-08, P2: 断开回调中增加路由层 RERR 通知。 \n
  * 2026-03-05, 全面规范化注释，增加参数调优指引。 \n
  */
 
@@ -83,8 +83,8 @@ extern "C" {
  *
  * @note  1. 池容量为 MESH_MAX_CONNECTIONS（默认 5），占用约 sizeof(mesh_conn_entry_t)*5 字节 RAM，
  *           可在 mesh_config.h 中根据硬件资源和组网规模进行 capacity 调整。
- *        2. entries 数组中 phase == CONN_IDLE 的槽位视为空闲，
- *           可被 alloc_entry() 分配给新连接；分配后需立即设置 phase=WAIT_ID 或 ACTIVE。
+ *        2. entries 数组中 state == MESH_CONN_STATE_IDLE 的槽位视为空闲，
+ *           可被 alloc_entry() 分配给新连接；分配后需立即设置 state=CONNECTED。
  *        3. count / server_count / client_count 由连接/断开回调维护，
  *           count == server_count + client_count 恒成立。
  *        4. 线程安全: 无内置锁，假设所有操作在同一任务上下文中完成。
@@ -251,7 +251,7 @@ void mesh_transport_on_client_disconnected(uint16_t conn_id);
  * @param  conn_id  待查找的 SLE 连接 ID（uint16_t）
  * @return 指向匹配的 mesh_conn_entry_t 条目的可读写指针；未找到返回 NULL
  *
- * @note   - 仅匹配 phase != CONN_IDLE 的条目，IDLE 槽位不会返回。
+ * @note   - 仅匹配 state == MESH_CONN_STATE_CONNECTED 的条目，IDLE 槽位不会返回。
  *         - 返回的是可读写指针，调用方可直接修改条目字段，但需注意并发安全。
  *         - 时间复杂度: O(MESH_MAX_CONNECTIONS)，线性遍历。
  */
@@ -264,7 +264,7 @@ mesh_conn_entry_t *mesh_transport_find_by_conn_id(uint16_t conn_id);
  *                    传入 MESH_ADDR_UNASSIGNED 将返回 NULL（未分配地址不参与匹配）
  * @return 指向匹配条目的可读写指针；未找到返回 NULL
  *
- * @note   - 仅匹配 phase == CONN_ACTIVE 的条目。
+ * @note   - 仅匹配 state == MESH_CONN_STATE_CONNECTED 的条目。
  *         - 若同一 mesh_addr 同时存在于 Server 和 Client 条目中（理论上可能），
  *           返回首个匹配项（索引较小的槽位）。
  *         - 时间复杂度: O(MESH_MAX_CONNECTIONS)。
