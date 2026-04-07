@@ -1,7 +1,5 @@
-#===============================================================================
-# @brief    Kconfig file.
+# Kconfig 配置文件
 # Copyright (c) @CompanyNameMagicTag 2023-2023. All rights reserved.
-#===============================================================================
 
 config SLE_UART_BUS
     int
@@ -34,8 +32,7 @@ choice
         bool "Enable SLE Mesh networking (Server + Client + Mesh)."
 endchoice
 
-# 注: Mesh 节点地址在 mesh/mesh_config.h 中的 MESH_NODE_ADDR 宏定义
-# 每个节点编译前需修改该值为不同地址 (0x0001, 0x0002, ...)
+# 注: 节点地址在 mesh/mesh_config.h 的 MESH_NODE_ADDR 中配置
 
 config SUPPORT_SLE_PERIPHERAL
     bool
@@ -45,7 +42,7 @@ config SUPPORT_SLE_CENTRAL
     bool
     default y if (SAMPLE_SUPPORT_SLE_MESH_CLIENT || SAMPLE_SUPPORT_SLE_MESH)
 
-# BLE 网关需要 BLE 协议栈支持
+# BLE 网关依赖 BLE 协议栈
 config SUPPORT_BLE
     bool
     default y if SAMPLE_SUPPORT_SLE_MESH
@@ -105,10 +102,3 @@ config EPD_DC_PIN
     depends on SAMPLE_SUPPORT_SLE_MESH_NETWORKING
     depends on SAMPLE_SUPPORT_SLE_MESH
     default 10
-
-config SUPPORT_WIFI_SOFTAP
-    bool
-    default y if SAMPLE_SUPPORT_SLE_MESH
-    help
-        Enable WiFi SoftAP for Socket image transfer.
-        PC connects to device hotspot and sends images via TCP.

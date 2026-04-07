@@ -1,22 +1,6 @@
 /**
- * @file  sle_uart_server.c
  * @brief SLE UART Server 模块实现（BearPi-Pico H3863 SLE Mesh 图传）
- * @details
- *   实现 SLE 服务端（Server 角色）的核心逻辑，包括：
- *   - SSAP Service / Property / Descriptor 注册
- *     （add_service → add_property(read+notify) → add_descriptor → start_service）
- *   - SSAP 回调注册（read / write / MTU 变更等）
- *   - SLE 连接/断开状态管理（含 Mesh 多连接场景下的方向判定与地址校验）
- *   - 配对完成回调处理
- *   - 通过 Notify（ssaps_notify_indicate）向指定 Client 发送数据
- *   - Mesh 模式下与 mesh_transport / sle_uart_client 的联动
- *
  * Copyright (c) HiSilicon (Shanghai) Technologies Co., Ltd. 2023-2023. All rights reserved.
- *
- * History:
- *   2023-07-17, Create file.
- *   2026-02-07, Modified for Mesh support.
- *   2026-02-08, Fix: unified connection callback with outgoing tracking.
  */
 #include "common_def.h"
 #include "securec.h"
@@ -41,11 +25,7 @@
 static char g_sle_uuid_app_uuid[UUID_LEN_2] = { 0x12, 0x34 };    /**< 应用层 UUID（用于 ssaps_register_server） */
 static char g_sle_property_value[OCTET_BIT_LEN] = { 0x0, 0x0, 0x0, 0x0, 0x0, 0x0 }; /**< Property 初始值 */
 
-/* ============================================================
- *  Mesh 模式：多连接支持
- *  芯片限制 SSAP Server 实例为 1，但可同时持有多条连接。
- *  g_sle_conn_hdl_list[] 记录所有作为 Server 被对端 Client 连入的 conn_id。
- * ============================================================ */
+/* Mesh 模式：多连接支持 */
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
 /* P8-B fix: 使用统一配置, 不再硬编码 (芯片限制 server=1) */
 #include "mesh_config.h"
@@ -80,31 +60,20 @@ static uint8_t g_sle_uart_base[] = { 0x37, 0xBE, 0xA8, 0x80, 0xFC, 0x70, 0x11, 0
 #include "mesh_transport.h"
 #endif
 
-/**
- * @brief  获取当前活动的 SLE 连接 ID
- * @return g_sle_conn_hdl（当前连接 ID，无连接时为 0）
- */
+/** 获取当前活动的 SLE 连接 ID */
 uint16_t get_connect_id(void)
 {
     return g_sle_conn_hdl;
 }
 
-/**
- * @brief  将 16-bit 数据以小端序写入字节数组
- * @param  _ptr [out] 目标缓冲区（至少 2 字节）
- * @param  data [in]  待编码的 16-bit 数据
- */
+/** 将 16-bit 数据以小端序写入字节数组 */
 static void encode2byte_little(uint8_t *_ptr, uint16_t data)
 {
     *(uint8_t *)((_ptr) + 1) = (uint8_t)((data) >> 0x8);
     *(uint8_t *)(_ptr) = (uint8_t)(data);
 }
 
-/**
- * @brief  用基础 UUID 模板填充 sle_uuid_t 结构
- * @param  out [out] 待填充的 UUID 结构体
- * @note   将 g_sle_uart_base 拷贝到 out->uuid，并设置长度为 UUID_LEN_2
- */
+/** 用基础 UUID 模板填充 sle_uuid_t 结构 */
 static void sle_uuid_set_base(sle_uuid_t *out)
 {
     errcode_t ret;
@@ -117,12 +86,7 @@ static void sle_uuid_set_base(sle_uuid_t *out)
     out->len = UUID_LEN_2;
 }
 
-/**
- * @brief  用 16-bit 短 UUID 构造完整的 128-bit UUID
- * @param  u2  [in]  16-bit UUID 值（如 0x2222）
- * @param  out [out] 输出的 UUID 结构体
- * @note   先填入基础模板，再将 u2 写入 uuid[14..15]（小端序）
- */
+/** 用 16-bit 短 UUID 构造完整的 128-bit UUID */
 static void sle_uuid_setu2(uint16_t u2, sle_uuid_t *out)
 {
     sle_uuid_set_base(out);
@@ -130,10 +94,7 @@ static void sle_uuid_setu2(uint16_t u2, sle_uuid_t *out)
     encode2byte_little(&out->uuid[UUID_INDEX], u2);
 }
 
-/**
- * @brief  调试用：打印 UUID 内容（支持 16-bit 和 128-bit 两种格式）
- * @param  uuid [in] 待打印的 UUID 结构体指针
- */
+/** 调试用：打印 UUID 内容（支持 16-bit 和 128-bit 两种格式） */
 static void sle_uart_uuid_print(sle_uuid_t *uuid)
 {
     if (uuid == NULL) {
@@ -156,19 +117,9 @@ static void sle_uart_uuid_print(sle_uuid_t *uuid)
     }
 }
 
-/* ============================================================
- *  SSAP 协议回调函数
- *  这些回调在 SSAP 协议事件（服务添加、MTU 变更等）发生时被协议栈调用。
- * ============================================================ */
+/* SSAP 协议回调函数 */
 
-/**
- * @brief  MTU 协商完成回调
- * @param  server_id [in] SSAP Server ID
- * @param  conn_id   [in] 连接 ID
- * @param  mtu_size  [in] 协商后的 MTU 信息
- * @param  status    [in] 操作状态码
- * @note   首次连接时设置 g_sle_pair_hdl 为 conn_id+1，标记已有配对连接
- */
+/** MTU 协商完成回调 */
 static void ssaps_mtu_changed_cbk(uint8_t server_id, uint16_t conn_id, ssap_exchange_info_t *mtu_size,
     errcode_t status)
 {
@@ -179,25 +130,14 @@ static void ssaps_mtu_changed_cbk(uint8_t server_id, uint16_t conn_id, ssap_exch
     }
 }
 
-/**
- * @brief  服务启动完成回调
- * @param  server_id [in] SSAP Server ID
- * @param  handle    [in] 服务句柄
- * @param  status    [in] 操作状态码
- */
+/** 服务启动完成回调 */
 static void ssaps_start_service_cbk(uint8_t server_id, uint16_t handle, errcode_t status)
 {
     sample_at_log_print("%s start service cbk server_id:%d, handle:%x, status:%x\r\n",
         SLE_UART_SERVER_LOG, server_id, handle, status);
 }
 
-/**
- * @brief  添加服务完成回调
- * @param  server_id [in] SSAP Server ID
- * @param  uuid      [in] 服务 UUID
- * @param  handle    [in] 分配到的服务句柄
- * @param  status    [in] 操作状态码
- */
+/** 添加服务完成回调 */
 static void ssaps_add_service_cbk(uint8_t server_id, sle_uuid_t *uuid, uint16_t handle, errcode_t status)
 {
     sample_at_log_print("%s add service cbk server_id:%x, handle:%x, status:%x\r\n",
@@ -205,14 +145,7 @@ static void ssaps_add_service_cbk(uint8_t server_id, sle_uuid_t *uuid, uint16_t 
     sle_uart_uuid_print(uuid);
 }
 
-/**
- * @brief  添加 Property（特征值）完成回调
- * @param  server_id      [in] SSAP Server ID
- * @param  uuid           [in] Property UUID
- * @param  service_handle [in] 所属服务句柄
- * @param  handle         [in] 分配到的 Property 句柄
- * @param  status         [in] 操作状态码
- */
+/** 添加 Property（特征值）完成回调 */
 static void ssaps_add_property_cbk(uint8_t server_id, sle_uuid_t *uuid, uint16_t service_handle,
     uint16_t handle, errcode_t status)
 {
@@ -221,14 +154,7 @@ static void ssaps_add_property_cbk(uint8_t server_id, sle_uuid_t *uuid, uint16_t
     sle_uart_uuid_print(uuid);
 }
 
-/**
- * @brief  添加 Descriptor（描述符）完成回调
- * @param  server_id       [in] SSAP Server ID
- * @param  uuid            [in] Descriptor UUID
- * @param  service_handle  [in] 所属服务句柄
- * @param  property_handle [in] 所属 Property 句柄
- * @param  status          [in] 操作状态码
- */
+/** 添加 Descriptor（描述符）完成回调 */
 static void ssaps_add_descriptor_cbk(uint8_t server_id, sle_uuid_t *uuid, uint16_t service_handle,
     uint16_t property_handle, errcode_t status)
 {
@@ -237,25 +163,14 @@ static void ssaps_add_descriptor_cbk(uint8_t server_id, sle_uuid_t *uuid, uint16
     sle_uart_uuid_print(uuid);
 }
 
-/**
- * @brief  删除所有服务完成回调
- * @param  server_id [in] SSAP Server ID
- * @param  status    [in] 操作状态码
- */
+/** 删除所有服务完成回调 */
 static void ssaps_delete_all_service_cbk(uint8_t server_id, errcode_t status)
 {
     sample_at_log_print("%s delete all service server_id:%x, status:%x\r\n",
         SLE_UART_SERVER_LOG, server_id, status);
 }
 
-/**
- * @brief  注册所有 SSAP 回调函数
- * @param  ssaps_read_callback  [in] 来自上层的读请求处理函数
- * @param  ssaps_write_callback [in] 来自上层的写请求处理函数
- * @return ERRCODE_SLE_SUCCESS 成功，其他值失败
- * @note   内部将 add_service / add_property / add_descriptor / start_service /
- *         delete_all_service / mtu_changed 等回调统一注册
- */
+/** 注册所有 SSAP 回调函数 */
 static errcode_t sle_ssaps_register_cbks(ssaps_read_request_callback ssaps_read_callback,
     ssaps_write_request_callback ssaps_write_callback)
 {
@@ -277,12 +192,7 @@ static errcode_t sle_ssaps_register_cbks(ssaps_read_request_callback ssaps_read_
     return ERRCODE_SLE_SUCCESS;
 }
 
-/**
- * @brief  向 SSAP 协议栈添加一个服务（Service）
- * @return ERRCODE_SLE_SUCCESS 成功，ERRCODE_SLE_FAIL 失败
- * @note   使用 SLE_UUID_SERVER_SERVICE (0x2222) 作为服务 UUID，
- *         成功后 g_service_handle 被赋值
- */
+/** 向 SSAP 协议栈添加一个服务（Service） */
 static errcode_t sle_uuid_server_service_add(void)
 {
     errcode_t ret;
@@ -296,15 +206,7 @@ static errcode_t sle_uuid_server_service_add(void)
     return ERRCODE_SLE_SUCCESS;
 }
 
-/**
- * @brief  向已添加的服务中注册 Property 和 Descriptor
- * @return ERRCODE_SLE_SUCCESS 成功，ERRCODE_SLE_FAIL 失败
- * @note   处理步骤：
- *         1. 构造 Property（READ + NOTIFY 权限），UUID = 0x2323
- *         2. 调用 ssaps_add_property_sync 注册，获得 g_property_handle
- *         3. 构造 Descriptor（READ + WRITE），类型为 USER_DESCRIPTION
- *         4. 调用 ssaps_add_descriptor_sync 注册到该 Property 下
- */
+/** 向已添加的服务中注册 Property 和 Descriptor */
 static errcode_t sle_uuid_server_property_add(void)
 {
     errcode_t ret;
@@ -347,12 +249,7 @@ static errcode_t sle_uuid_server_property_add(void)
     return ERRCODE_SLE_SUCCESS;
 }
 
-/**
- * @brief  完整的 SSAP 服务注册流程
- * @return ERRCODE_SLE_SUCCESS 成功，ERRCODE_SLE_FAIL 失败
- * @note   流程：register_server → set_info(MTU=520) → add_service → add_property → start_service
- *         MTU 设为 520 以匹配客户端，保证大帧 Notify 不被截断
- */
+/** 完整的 SSAP 服务注册流程 */
 static errcode_t sle_uart_server_add(void)
 {
     errcode_t ret;
@@ -365,8 +262,7 @@ static errcode_t sle_uart_server_add(void)
     }
     ssaps_register_server(&app_uuid, &g_server_id);
 
-    /* O4: 设置服务端 MTU=520, 匹配客户端 MTU, 允许大帧 notify
-     * 默认值 208 太小, 导致 >208B 的 mesh 帧 notify 失败 */
+    /* O4: 设置服务端 MTU=520, 匹配客户端 MTU, 允许大帧 notify */
     ssap_exchange_info_t server_info = {0};
     server_info.mtu_size = 520;
     server_info.version  = 1;
@@ -392,14 +288,7 @@ static errcode_t sle_uart_server_add(void)
     return ERRCODE_SLE_SUCCESS;
 }
 
-/**
- * @brief  通过 UUID 匹配方式向当前连接发送 Notify
- * @param  data [in] 待发送的数据指针
- * @param  len  [in] 数据长度（字节）
- * @return ERRCODE_SLE_SUCCESS 成功，其他值失败
- * @note   内部通过 ssaps_notify_indicate_by_uuid 发送，
- *         使用 g_sle_conn_hdl 作为目标连接 ID
- */
+/** 通过 UUID 匹配方式向当前连接发送 Notify */
 errcode_t sle_uart_server_send_report_by_uuid(const uint8_t *data, uint8_t len)
 {
     errcode_t ret;
@@ -429,13 +318,7 @@ errcode_t sle_uart_server_send_report_by_uuid(const uint8_t *data, uint8_t len)
     return ERRCODE_SLE_SUCCESS;
 }
 
-/**
- * @brief  通过 Handle 方式向当前连接发送 Notify
- * @param  data [in] 待发送的数据指针
- * @param  len  [in] 数据长度（字节，不超过 UART_BUFF_LENGTH）
- * @return ERRCODE_SLE_SUCCESS 成功，其他值失败
- * @note   使用栈上缓冲区 receive_buf 拷贝数据后发送，适用于较小数据帧
- */
+/** 通过 Handle 方式向当前连接发送 Notify */
 errcode_t sle_uart_server_send_report_by_handle(const uint8_t *data, uint16_t len)
 {
     ssaps_ntf_ind_t param = {0};
@@ -450,19 +333,9 @@ errcode_t sle_uart_server_send_report_by_handle(const uint8_t *data, uint16_t le
     return ssaps_notify_indicate(g_server_id, g_sle_conn_hdl, &param);
 }
 
-/* ============================================================
- *  Mesh 新增接口（多连接 Notify 与状态查询）
- * ============================================================ */
+/* Mesh 新增接口（多连接 Notify 与状态查询） */
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
-/**
- * @brief  向指定 conn_id 的 Client 发送 Notify
- * @param  conn_id [in] 目标 SLE 连接 ID
- * @param  data    [in] 待发送数据指针（零拷贝，直接传递给协议栈）
- * @param  len     [in] 数据长度（字节）
- * @return ERRCODE_SUCC 成功，其他值失败
- * @note   与 send_report_by_handle 不同，此函数不使用 g_sle_conn_hdl，
- *         而是直接指定 conn_id，供 mesh_transport 层按需转发
- */
+/** 向指定 conn_id 的 Client 发送 Notify */
 errcode_t sle_uart_server_send_to_conn(uint16_t conn_id, const uint8_t *data, uint16_t len)
 {
     ssaps_ntf_ind_t param = {0};
@@ -479,60 +352,27 @@ errcode_t sle_uart_server_send_to_conn(uint16_t conn_id, const uint8_t *data, ui
     return ret;
 }
 
-/**
- * @brief  获取 SSAP Server ID
- * @return g_server_id
- */
+/** 获取 SSAP Server ID */
 uint8_t sle_uart_server_get_server_id(void)
 {
     return g_server_id;
 }
 
-/**
- * @brief  获取 Notify Property Handle
- * @return g_property_handle
- */
+/** 获取 Notify Property Handle */
 uint16_t sle_uart_server_get_property_handle(void)
 {
     return g_property_handle;
 }
 
-/**
- * @brief  获取 Server 角色当前已连接数
- * @return g_sle_conn_count（0 ~ MAX_SERVER_CONN）
- */
+/** 获取 Server 角色当前已连接数 */
 uint8_t sle_uart_server_get_conn_count(void)
 {
     return g_sle_conn_count;
 }
 #endif /* CONFIG_SAMPLE_SUPPORT_SLE_MESH */
 
-/* ============================================================
- *  连接状态回调
- *
- *  Mesh 模式: 统一回调, 通过出站连接追踪区分方向.
- *
- *  原理:
- *    Client 端在 seek_disable_cbk 中调用 sle_connect_remote_device 前
- *    会设置 g_outgoing_pending=true 并记录目标地址.
- *    当连接回调触发时, 用 sle_uart_client_check_outgoing(addr) 检查
- *    是否匹配正在等待的出站连接. 匹配 → CLIENT, 不匹配 → SERVER.
- * ============================================================ */
-/**
- * @brief  SLE 连接状态变更回调（协议栈触发）
- * @param  conn_id      [in] 连接 ID
- * @param  addr         [in] 对端 SLE 地址
- * @param  conn_state   [in] 连接状态（CONNECTED / DISCONNECTED）
- * @param  pair_state   [in] 配对状态
- * @param  disc_reason  [in] 断连原因码
- * @note   Mesh 模式下的核心判定逻辑：
- *         - 连接时：通过 sle_uart_client_check_outgoing(addr) 判断方向
- *           · 匹配出站 → CLIENT 方向，调用 sle_uart_client_on_connected
- *           · 不匹配  → SERVER 方向，校验 mesh 地址有效性后加入列表，
- *             调用 mesh_transport_on_server_connected
- *         - 断开时：遍历 g_sle_conn_hdl_list 确认是否为 Server 连接，
- *           并校验地址防止 conn_id 复用导致误删
- */
+/* 连接状态回调 */
+/** SLE 连接状态变更回调（协议栈触发） */
 static void sle_connect_state_changed_cbk(uint16_t conn_id, const sle_addr_t *addr,
     sle_acb_state_t conn_state, sle_pair_state_t pair_state, sle_disc_reason_t disc_reason)
 {
@@ -553,8 +393,7 @@ static void sle_connect_state_changed_cbk(uint16_t conn_id, const sle_addr_t *ad
                                 SLE_UART_SERVER_LOG, conn_id);
             sle_uart_client_on_connected(conn_id, addr);
         } else {
-            /* 不匹配 → 这是对方连入我们的 Server
-             * Fix: 验证 mesh 地址是否有效, 过滤幽灵设备 */
+            /* 不匹配 → 这是对方连入我们的 Server */
             uint16_t remote_mesh = (uint16_t)((addr->addr[5] << 8) | addr->addr[4]);
             if (remote_mesh == 0 || remote_mesh >= 0xFFFE) {
                 /* 非 mesh 设备 (幽灵设备: 地址为0, 广播地址0xFFFF, 或网关预留0xFFFE) */
@@ -573,20 +412,14 @@ static void sle_connect_state_changed_cbk(uint16_t conn_id, const sle_addr_t *ad
             }
             mesh_transport_on_server_connected(conn_id, addr);
 
-            /* P8-B fix: 通知 client 逻辑: 该地址已通过 server 连入,
-             * 无需再尝试 outgoing 连接, 清除相关退避记录 */
+            /* P8-B fix: 通知 client 逻辑: 该地址已通过 server 连入, */
             sle_uart_client_on_server_neighbor(addr);
         }
 #endif
 
     } else if (conn_state == SLE_ACB_STATE_DISCONNECTED) {
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
-        /* ============================================================
-         *  P4 修复: 断开时必须校验地址
-         *
-         *  SLE 协议栈对失败的出站连接尝试报的 disconnect 可能
-         *  复用已有连接的 conn_id. 必须比对地址, 避免误删活着的连接.
-         * ============================================================ */
+        /* P4 修复: 断开时必须校验地址 */
 
         /* 1) 检查是否为 Server 连接 — 同时校验地址 */
         bool was_server_conn = false;
@@ -634,14 +467,7 @@ static void sle_connect_state_changed_cbk(uint16_t conn_id, const sle_addr_t *ad
     }
 }
 
-/**
- * @brief  SLE 配对完成回调
- * @param  conn_id [in] 连接 ID
- * @param  addr    [in] 对端 SLE 地址
- * @param  status  [in] 配对结果状态码
- * @note   配对成功后重新设置 MTU=520，确保后续 Notify 可承载大帧数据；
- *         Mesh 模式下同时通知 Client 逻辑处理配对完成事件
- */
+/** SLE 配对完成回调 */
 static void sle_pair_complete_cbk(uint16_t conn_id, const sle_addr_t *addr, errcode_t status)
 {
     sample_at_log_print("%s pair complete conn_id:%02x, status:%x\r\n",
@@ -661,10 +487,7 @@ static void sle_pair_complete_cbk(uint16_t conn_id, const sle_addr_t *addr, errc
 #endif
 }
 
-/**
- * @brief  注册 SLE 连接管理回调（连接状态变更 + 配对完成）
- * @return ERRCODE_SLE_SUCCESS 成功，其他值失败
- */
+/** 注册 SLE 连接管理回调（连接状态变更 + 配对完成） */
 static errcode_t sle_conn_register_cbks(void)
 {
     errcode_t ret;
@@ -680,28 +503,13 @@ static errcode_t sle_conn_register_cbks(void)
     return ERRCODE_SLE_SUCCESS;
 }
 
-/**
- * @brief  查询当前是否有 Client 已完成配对
- * @return 非零（conn_id+1）表示已配对，0 表示未配对
- */
+/** 查询当前是否有 Client 已完成配对 */
 uint16_t sle_uart_client_is_connected(void)
 {
     return g_sle_pair_hdl;
 }
 
-/**
- * @brief  SLE UART Server 模块初始化入口
- * @param  ssaps_read_callback  [in] 上层提供的 SSAP 读请求处理回调
- * @param  ssaps_write_callback [in] 上层提供的 SSAP 写请求处理回调
- * @return ERRCODE_SLE_SUCCESS 成功，其他值失败
- * @note   初始化步骤：
- *         1. enable_sle() — 使能 SLE 协议栈
- *         2. 注册广播回调（sle_uart_announce_register_cbks）
- *         3. 注册连接管理回调（sle_conn_register_cbks）
- *         4. 注册 SSAP 回调（sle_ssaps_register_cbks）
- *         5. 注册服务并启动（sle_uart_server_add）
- *         6. 初始化并启动广播（sle_uart_server_adv_init）
- */
+/** SLE UART Server 模块初始化入口 */
 errcode_t sle_uart_server_init(ssaps_read_request_callback ssaps_read_callback,
     ssaps_write_request_callback ssaps_write_callback)
 {
@@ -742,11 +550,7 @@ errcode_t sle_uart_server_init(ssaps_read_request_callback ssaps_read_callback,
     return ERRCODE_SLE_SUCCESS;
 }
 
-/**
- * @brief  注册上层消息队列回调
- * @param  sle_uart_server_msg [in] 回调函数指针（NULL 则不通知）
- * @note   断连等事件发生时，通过此回调向上层发送消息字符串
- */
+/** 注册上层消息队列回调 */
 void sle_uart_server_register_msg(sle_uart_server_msg_queue sle_uart_server_msg)
 {
     g_sle_uart_server_msg_queue = sle_uart_server_msg;

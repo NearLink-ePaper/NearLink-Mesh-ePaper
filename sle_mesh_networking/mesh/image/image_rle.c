@@ -1,20 +1,4 @@
-/**
- * @file  image_rle.c
- * @brief 二值图像 RLE 流式解码器实现
- *
- * @details
- *   本文件实现 image_rle.h 中声明的流式 RLE 解码器。
- *   编码格式兼容 compress.py 的 rle_encode() 输出。
- *
- *   解码器状态机:
- *     OPCODE ──(Literal 0xxxxxxx)──→ 输出 7 像素 ──→ OPCODE
- *     OPCODE ──(RLE 1xx0xxxxx)──→ 直接 EMIT
- *     OPCODE ──(RLE 1xx1xxxxx)──→ READ_COUNT ──(末续传)──→ EMIT
- *     EMIT   ──(count 耗尽)──→ OPCODE
- *
- *   像素以 bit 为单位逐个输出, 8 bit 凑成 1 字节写入缓冲区,
- *   缓冲区满或全部解码完成时通过回调送出。
- */
+/** 二值图像 RLE 流式解码器实现 */
 
 #include "image_rle.h"
 #include <string.h>
@@ -29,11 +13,7 @@ void rle_init(rle_ctx_t *ctx, uint32_t expected_len,
     ctx->state        = RLE_STATE_OPCODE;
 }
 
-/**
- * @brief  输出一个像素 bit, 内部逐 bit 拼装为字节
- * @param  ctx  解码器上下文
- * @param  val  像素值 (0 或 1)
- */
+/** 输出一个像素 bit, 内部逐 bit 拼装为字节 */
 static void emit_pixel(rle_ctx_t *ctx, uint8_t val)
 {
     if (val) {
@@ -126,10 +106,7 @@ void rle_decode(rle_ctx_t *ctx, const uint8_t *data, uint32_t len)
     }
 }
 
-/* ═══════════════════════════════════════════════════════════════
- *  RLE 编码器 (一次性, 非流式)
- *  与上方解码器格式完全对称, 可用于固件端自测 round-trip。
- * ═══════════════════════════════════════════════════════════════ */
+/* ═══════════════════════════════════════════════════════════════ */
 
 /** 从原始 1bpp 字节数据中读取第 pixel_idx 个像素 (MSB first) */
 static inline uint8_t get_pixel(const uint8_t *raw, uint32_t pixel_idx)

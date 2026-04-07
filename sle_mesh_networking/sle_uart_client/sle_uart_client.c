@@ -1,30 +1,6 @@
 /**
- * @file   sle_uart_client.c
- * @brief  SLE UART 客户端模块 —— 扫描 / 连接 / 服务发现 / 数据收发
- * @details
- *   本文件实现 BearPi-Pico H3863 SLE Mesh 图传项目中的 **Client 角色** 逻辑。
- *   主要职责：
- *   1. 主动扫描 (sle_start_seek) 发现附近 SLE 广播设备
- *   2. 管理最多 MESH_MAX_CLIENT_CONN 个并发客户端连接
- *   3. 服务发现 (ssapc_find_structure) 获取属性句柄
- *   4. 通过 ssapc_write_req 向对端发送数据
- *   5. 接收对端 Notification/Indication 数据
- *   6. 与 mesh_transport 层交互：上报连接/断开事件、接收数据转发
- *
- *   关键设计：
- *   - conn_info 数组管理多连接状态（conn_id、pair_status）
- *   - 扫描暂停 / 恢复机制（g_scan_paused）避免传输与扫描冲突
- *   - 出站连接追踪（g_outgoing_pending + g_outgoing_addr）区分方向
- *   - 指数退避（backoff_table）防止对同一目标快速重试死循环
- *   - 断线重连记忆（reconnect_list）优先连接失联邻居
- *   - conn_id 冲突检测（地址校验）保护已有连接不被误删
- *
+ * @brief SLE UART 客户端模块 —— 扫描 / 连接 / 服务发现 / 数据收发
  * Copyright (c) HiSilicon (Shanghai) Technologies Co., Ltd. 2023-2023. All rights reserved.
- *
- * History:
- *   2023-04-03  创建文件
- *   2026-02-07  增加 Mesh 支持
- *   2026-02-08  统一连接回调 + 出站连接追踪机制
  */
 /* === 系统头文件 === */
 #include "common_def.h"
@@ -42,13 +18,13 @@
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
 #include "mesh_types.h"
 #include "mesh_config.h"
+#include "mesh_api.h"
 #include "mesh_transport.h"
 #include "mesh_route.h"
+extern uint16_t mesh_get_root_addr(void);
 #endif
 
-/* ===================================================================
- *  常量定义 —— MTU / 扫描参数 / 超时等
- * =================================================================== */
+/* 常量定义 —— MTU / 扫描参数 / 超时等 */
 #define SLE_MTU_SIZE_DEFAULT            520   /**< 默认 MTU 大小（字节） */
 #define SLE_SEEK_INTERVAL_DEFAULT       100   /**< 扫描间隔（单位: 0.625ms，即 62.5ms） */
 #define SLE_SEEK_WINDOW_DEFAULT         100   /**< 扫描窗口（同上） */
@@ -59,11 +35,7 @@
 #define SLE_UART_RECV_CNT               1000  /**< 接收计数阀值 */
 #define SLE_UART_LOW_LATENCY_2K         2000  /**< 低延迟模式参数（2K） */
 
-/* ===================================================================
- *  扫描目标名称
- *  Mesh 模式: 扫描 MESH_ADV_NAME_PREFIX 前缀的广播名
- *  单机模式: 扫描 "sle_uart_server"
- * =================================================================== */
+/* 扫描目标名称 */
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
 #define SLE_UART_SERVER_SCAN_NAME       MESH_ADV_NAME_PREFIX  /**< Mesh 模式扫描前缀 */
 #else
@@ -82,9 +54,7 @@
 #define SLE_UART_CLIENT_MAX_CON         8                     /**< 单机模式客户端上限 */
 #endif
 
-/* ===================================================================
- *  全局变量 —— 服务发现结果、回调结构体、连接管理
- * =================================================================== */
+/* 全局变量 —— 服务发现结果、回调结构体、连接管理 */
 static ssapc_find_service_result_t g_sle_uart_find_service_result = { 0 };  /**< 服务发现结果缓存 */
 static sle_announce_seek_callbacks_t g_sle_uart_seek_cbk = { 0 };          /**< 扫描回调集合 */
 static ssapc_callbacks_t g_sle_uart_ssapc_cbk = { 0 };                     /**< SSAP Client 回调集合 */
@@ -93,27 +63,12 @@ ssapc_write_param_t g_sle_uart_send_param = { 0 };                         /**< 
 uint16_t g_sle_uart_conn_id[SLE_UART_CLIENT_MAX_CON] = { 0 };              /**< 已连接 conn_id 列表 */
 uint16_t g_sle_uart_conn_num = 0;                                          /**< 当前客户端连接数 */
 
-/* ===================================================================
- *  非 Mesh 模式: 保留原有连接回调结构体
- *  Mesh 模式下该回调由 Server 统一注册，此处不需要
- * =================================================================== */
+/* 非 Mesh 模式: 保留原有连接回调结构体 */
 #if !defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
 static sle_connection_callbacks_t g_sle_uart_connect_cbk = { 0 };  /**< 单机模式连接回调 */
 #endif
 
-/* ============================================================
- *  Mesh 模式: 出站连接追踪
- *
- *  问题背景:
- *    sle_connection_register_callbacks 是全局覆盖 (SET) 型,
- *    Server 和 Client 不能各自注册, 所以统一在 Server 注册.
- *    但统一回调需要区分 "我连出去的" (Client) vs "别人连进来的" (Server).
- *
- *  方案:
- *    Client 发起连接前设置 g_outgoing_pending = true 并记录目标地址.
- *    统一回调中通过 sle_uart_client_check_outgoing() 匹配, 匹配成功
- *    即为 Client 出站连接.
- * ============================================================ */
+/* Mesh 模式: 出站连接追踪 */
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
 static bool g_outgoing_pending = false;       /**< 是否有出站连接正在进行 */
 static sle_addr_t g_outgoing_addr = { 0 };    /**< 当前出站连接的目标 SLE 地址 */
@@ -123,30 +78,30 @@ static bool g_scan_paused = false;            /**< P5: FC 传输期间持久暂�
 static bool g_seek_running = false;           /**< seek 是否正在运行，只有 true 时才调用 sle_stop_seek */
 #define MESH_OUTGOING_TIMEOUT_MS  8000        /**< 出站连接超时 8 秒，防止永久堵塞 */
 
-/* P9: 记住最近超时的 outgoing 目标地址
- * 用途：SLE 协议栈在 outgoing 失败时会延迟触发已有 conn_id 的 disconnect，
- * 到达时 g_outgoing_pending 已被超时处理清除。如不保存最近地址，
- * 将无法识别这些迟到的“假 disconnect”，导致冲突退避永远不触发。 */
+#define MESH_VISIBLE_NODE_MAX      24
+#define MESH_VISIBLE_NODE_TTL_MS   8000
+
+typedef struct {
+    uint16_t mesh_addr;
+    uint32_t last_seen_ms;
+} mesh_visible_node_t;
+
+static mesh_visible_node_t g_visible_nodes[MESH_VISIBLE_NODE_MAX] = { 0 };
+static uint16_t g_forced_connect_target = MESH_ADDR_UNASSIGNED;
+static uint32_t g_forced_connect_until_ms = 0;
+
+/* P9: 记住最近超时的 outgoing 目标地址 */
 static sle_addr_t g_last_outgoing_addr = { 0 };    /**< 上次 outgoing 的目标地址 */
 static uint32_t g_last_outgoing_done_ms = 0;       /**< 上次 outgoing 结束（超时/失败）时间 */
 #define MESH_LATE_DISCONNECT_WINDOW_MS  3000       /**< 超时后 3s 内的 MISMATCH 仍视为冲突 */
 
-/* ===================================================================
- *  P4: 连接失败指数退避机制
- *
- *  设计目的: 防止对同一目标快速重试形成死循环。
- *  策略: 失败后等待递增的冷却时间 (5s→2min)，
- *         连续失败超过 MESH_BACKOFF_GIVEUP 次则放弃重试。
- *  P8-B 扩展: conn_id 冲突使用更激进的退避倍率。
- * =================================================================== */
+/* P4: 连接失败指数退避机制 */
 #define MESH_BACKOFF_MAX          8       /**< 退避表容量（最多追踪的目标数） */
 #define MESH_BACKOFF_INIT_MS      5000    /**< 首次退避 5 秒 */
 #define MESH_BACKOFF_MAX_MS       120000  /**< 最大退避 2 分钟 */
 #define MESH_BACKOFF_GIVEUP       4       /**< 连续失败 4 次后放弃 (P9: 从 8 降至 4) */
 
-/**
- * @brief 退避表条目 —— 记录单个目标地址的重试状态
- */
+/** 退避表条目 —— 记录单个目标地址的重试状态 */
 typedef struct {
     uint8_t  addr[SLE_ADDR_LEN];   /**< 目标 SLE 地址 */
     bool     active;               /**< 本条目是否有效 */
@@ -158,11 +113,7 @@ typedef struct {
 
 static mesh_backoff_entry_t g_backoff_table[MESH_BACKOFF_MAX] = { 0 };  /**< 退避表全局实例 */
 
-/**
- * @brief  在退避表中查找指定地址的条目
- * @param  addr  目标 SLE 地址（6 字节）
- * @return 找到则返回指针，否则返回 NULL
- */
+/** 在退避表中查找指定地址的条目 */
 static mesh_backoff_entry_t *backoff_find(const uint8_t *addr)
 {
     for (int i = 0; i < MESH_BACKOFF_MAX; i++) {
@@ -174,12 +125,7 @@ static mesh_backoff_entry_t *backoff_find(const uint8_t *addr)
     return NULL;
 }
 
-/**
- * @brief  分配一个新的退避表条目
- * @param  addr  目标 SLE 地址（6 字节）
- * @return 新分配（或淨汰后复用）的条目指针
- * @note   当表满时，淨汰策略为替换失败次数最多的条目
- */
+/** 分配一个新的退避表条目 */
 static mesh_backoff_entry_t *backoff_alloc(const uint8_t *addr)
 {
     /* 先找空位 */
@@ -209,12 +155,7 @@ static mesh_backoff_entry_t *backoff_alloc(const uint8_t *addr)
     return &g_backoff_table[worst];
 }
 
-/**
- * @brief  记录一次连接失败，计算下次重试时间
- * @param  addr  失败的目标 SLE 地址
- * @note   指数退避: 5s → 10s → 20s → 40s → 80s → 120s(cap)。
- *         达到 MESH_BACKOFF_GIVEUP 次后不再重试。
- */
+/** 记录一次连接失败，计算下次重试时间 */
 static void backoff_record_fail(const uint8_t *addr)
 {
     mesh_backoff_entry_t *e = backoff_find(addr);
@@ -241,13 +182,7 @@ static void backoff_record_fail(const uint8_t *addr)
     }
 }
 
-/**
- * @brief  记录 conn_id 冲突，使用更激进的退避倍率
- * @param  addr  冲突的目标 SLE 地址
- * @note   P8-B: 冲突思路 —— 新连接打断已有连接的 conn_id，
- *         使用 MESH_CONNID_CONFLICT_BACKOFF_MULT 倍率快速拉开重试间隔。
- *         达到 MESH_CONNID_CONFLICT_GIVEUP 次则彻底放弃。
- */
+/** 记录 conn_id 冲突，使用更激进的退避倍率 */
 static void backoff_record_conflict(const uint8_t *addr)
 {
     mesh_backoff_entry_t *e = backoff_find(addr);
@@ -258,9 +193,9 @@ static void backoff_record_conflict(const uint8_t *addr)
     e->conflict_count++;
     e->connecting = false;
 
-    /* 冲突使用更大的退避倍率 */
+    /* 冲突退避仅基于冲突次数, 不与普通失败次数叠加 */
     uint32_t delay = MESH_BACKOFF_INIT_MS;
-    for (uint8_t i = 1; i < e->fail_count && i < 6; i++) {
+    for (uint8_t i = 1; i < e->conflict_count && i < 6; i++) {
         delay *= MESH_CONNID_CONFLICT_BACKOFF_MULT;
     }
     if (delay > MESH_BACKOFF_MAX_MS) delay = MESH_BACKOFF_MAX_MS;
@@ -278,10 +213,7 @@ static void backoff_record_conflict(const uint8_t *addr)
     }
 }
 
-/**
- * @brief  连接成功后清除退避记录
- * @param  addr  成功连接的目标 SLE 地址
- */
+/** 连接成功后清除退避记录 */
 static void backoff_clear(const uint8_t *addr)
 {
     mesh_backoff_entry_t *e = backoff_find(addr);
@@ -294,11 +226,7 @@ static void backoff_clear(const uint8_t *addr)
     }
 }
 
-/**
- * @brief  检查指定地址是否应该跳过（处于退避期 / 已放弃 / 正在连接中）
- * @param  addr  目标 SLE 地址
- * @return true = 应该跳过，false = 可以尝试连接
- */
+/** 检查指定地址是否应该跳过（处于退避期 / 已放弃 / 正在连接中） */
 static bool backoff_should_skip(const uint8_t *addr)
 {
     mesh_backoff_entry_t *e = backoff_find(addr);
@@ -310,10 +238,7 @@ static bool backoff_should_skip(const uint8_t *addr)
     return false;
 }
 
-/**
- * @brief  标记正在尝试连接某目标（防止重复发起）
- * @param  addr  目标 SLE 地址
- */
+/** 标记正在尝试连接某目标（防止重复发起） */
 static void backoff_mark_connecting(const uint8_t *addr)
 {
     mesh_backoff_entry_t *e = backoff_find(addr);
@@ -323,29 +248,16 @@ static void backoff_mark_connecting(const uint8_t *addr)
     e->connecting = true;
 }
 
-/* ===================================================================
- *  P4: 闪断检测 —— 连接建立后短时间内断开视为连接失败
- *  记录每个 conn_id 的连接时间和地址，断开时检查存活时间。
- *  若 < MESH_FLASH_DISCONNECT_MS 则触发退避，否则清除退避。
- * =================================================================== */
+/* P4: 闪断检测 —— 连接建立后短时间内断开视为连接失败 */
 #define MESH_FLASH_DISCONNECT_MS  3000  /**< <3秒断开视为“闪断”（连接失败） */
 static uint32_t g_client_conn_time[MESH_MAX_CLIENT_CONN + MESH_MAX_SERVER_CONN + 1];  /**< conn_id 对应的连接建立时间 */
 static sle_addr_t g_client_conn_addr[MESH_MAX_CLIENT_CONN + MESH_MAX_SERVER_CONN + 1]; /**< conn_id 对应的对端地址 */
 
-/* ===================================================================
- *  P3: 断线重连记忆 —— 记录失联邻居，扫描时优先重连
- *
- *  设计思路:
- *  - 邻居断开时记录其 mesh_addr
- *  - 扫描结果中若匹配则优先发起连接
- *  - MESH_RECONNECT_TTL_MS 超时后自动放弃
- * =================================================================== */
+/* P3: 断线重连记忆 —— 记录失联邻居，扫描时优先重连 */
 #define MESH_RECONNECT_MAX  4          /**< 重连记忆表容量 */
 #define MESH_RECONNECT_TTL_MS  60000   /**< 60 秒后放弃重连 */
 
-/**
- * @brief 重连记忆表条目
- */
+/** 重连记忆表条目 */
 typedef struct {
     uint16_t mesh_addr;  /**< 失联邻居的 Mesh 地址 */
     uint32_t lost_ms;    /**< 失联时间戳 */
@@ -354,15 +266,7 @@ typedef struct {
 
 static mesh_reconnect_entry_t g_reconnect_list[MESH_RECONNECT_MAX] = { 0 };  /**< 重连记忆表全局实例 */
 
-/**
- * @brief  添加一个失联邻居到重连记忆表
- * @param  mesh_addr  失联邻居的 Mesh 地址
- * @note   处理步骤:
- *         1. 跳过未分配地址
- *         2. 已存在则刷新时间
- *         3. 找空位插入
- *         4. 表满则覆盖最旧条目
- */
+/** 添加一个失联邻居到重连记忆表 */
 static void mesh_reconnect_add(uint16_t mesh_addr)
 {
     if (mesh_addr == MESH_ADDR_UNASSIGNED) return;
@@ -398,10 +302,7 @@ static void mesh_reconnect_add(uint16_t mesh_addr)
     g_reconnect_list[oldest].active = true;
 }
 
-/**
- * @brief  从重连记忆表中移除指定 Mesh 地址
- * @param  mesh_addr  已重连成功的邻居 Mesh 地址
- */
+/** 从重连记忆表中移除指定 Mesh 地址 */
 static void mesh_reconnect_remove(uint16_t mesh_addr)
 {
     for (uint8_t i = 0; i < MESH_RECONNECT_MAX; i++) {
@@ -411,13 +312,7 @@ static void mesh_reconnect_remove(uint16_t mesh_addr)
     }
 }
 
-/**
- * @brief  断线重连 & 退避表老化清理（由主循环周期调用）
- * @note   处理步骤:
- *         1. 清理重连表中超过 MESH_RECONNECT_TTL_MS 的条目
- *         2. 清理退避表中“已放弃”且冷却超过 5 分钟的条目
- *            （P9: 因 conn_id 冲突放弃的不重置，因为冲突是结构性问题）
- */
+/** 断线重连 & 退避表老化清理（由主循环周期调用） */
 void sle_uart_client_reconnect_cleanup(void)
 {
     uint32_t now = osal_get_tick_ms();
@@ -430,10 +325,7 @@ void sle_uart_client_reconnect_cleanup(void)
         }
     }
 
-    /* P4: 退避表老化 — "已放弃"的条目在 5 分钟后重置, 允许重新尝试
-     * 冲突条目使用更长的冷却时间 (30 分钟) 后也重置, 因为长时间运行后
-     * SLE conn_id 池状态会变化, 之前冲突的目标可能不再冲突.
-     * 永久黑名单会导致长时间运行后网络分裂无法自愈. */
+    /* P4: 退避表老化 — "已放弃"的条目在 5 分钟后重置, 允许重新尝试 */
     for (uint8_t i = 0; i < MESH_BACKOFF_MAX; i++) {
         if (g_backoff_table[i].active &&
             g_backoff_table[i].fail_count >= MESH_BACKOFF_GIVEUP &&
@@ -453,31 +345,78 @@ void sle_uart_client_reconnect_cleanup(void)
         }
     }
 }
+
+static void mesh_visible_record(uint16_t mesh_addr)
+{
+    if (mesh_addr == MESH_ADDR_UNASSIGNED) {
+        return;
+    }
+    uint32_t now = osal_get_tick_ms();
+    int free_idx = -1;
+    int oldest_idx = 0;
+    uint32_t oldest_ms = 0xFFFFFFFF;
+
+    for (int i = 0; i < MESH_VISIBLE_NODE_MAX; i++) {
+        if (g_visible_nodes[i].mesh_addr == mesh_addr) {
+            g_visible_nodes[i].last_seen_ms = now;
+            return;
+        }
+        if (g_visible_nodes[i].mesh_addr == 0 && free_idx < 0) {
+            free_idx = i;
+        }
+        if (g_visible_nodes[i].last_seen_ms < oldest_ms) {
+            oldest_ms = g_visible_nodes[i].last_seen_ms;
+            oldest_idx = i;
+        }
+    }
+
+    int use_idx = (free_idx >= 0) ? free_idx : oldest_idx;
+    g_visible_nodes[use_idx].mesh_addr = mesh_addr;
+    g_visible_nodes[use_idx].last_seen_ms = now;
+}
+
+uint8_t sle_uart_client_get_visible_mesh_nodes(uint16_t *addrs, uint8_t max_count)
+{
+    if (addrs == NULL || max_count == 0) {
+        return 0;
+    }
+    uint8_t out = 0;
+    uint32_t now = osal_get_tick_ms();
+    for (int i = 0; i < MESH_VISIBLE_NODE_MAX && out < max_count; i++) {
+        if (g_visible_nodes[i].mesh_addr == 0) {
+            continue;
+        }
+        if (now - g_visible_nodes[i].last_seen_ms > MESH_VISIBLE_NODE_TTL_MS) {
+            continue;
+        }
+        addrs[out++] = g_visible_nodes[i].mesh_addr;
+    }
+    return out;
+}
+
+void sle_uart_client_force_connect_target(uint16_t mesh_addr, uint32_t ttl_ms)
+{
+    if (mesh_addr == MESH_ADDR_UNASSIGNED || ttl_ms == 0) {
+        g_forced_connect_target = MESH_ADDR_UNASSIGNED;
+        g_forced_connect_until_ms = 0;
+        return;
+    }
+    g_forced_connect_target = mesh_addr;
+    g_forced_connect_until_ms = osal_get_tick_ms() + ttl_ms;
+    osal_printk("%s force connect target=0x%04X ttl=%lums\r\n",
+                SLE_UART_CLIENT_LOG, mesh_addr, (unsigned long)ttl_ms);
+}
 #endif
 
-/**
- * @brief  获取全局写请求参数结构体指针
- * @return 指向 g_sle_uart_send_param，调用方填充 data 后用于 ssapc_write_req
- */
+/** 获取全局写请求参数结构体指针 */
 ssapc_write_param_t *get_g_sle_uart_send_param(void)
 {
     return &g_sle_uart_send_param;
 }
 
-/* ===================================================================
- *  扫描控制 —— 暂停 / 恢复 / 启动
- *
- *  设计思路:
- *  - pause/resume 用于 FC 传输期间避免扫描干扰吞吐
- *  - start_scan 为统一入口，内部先 stop 再 start，确保干净状态
- *  - g_scan_paused 为持久标记，阻止主循环/回调中意外重启扫描
- * =================================================================== */
+/* 扫描控制 —— 暂停 / 恢复 / 启动 */
 
-/**
- * @brief  暂停 SLE 扫描（P3: 传输期间）
- * @note   设置 g_scan_paused = true 后调用 sle_stop_seek()。
- *         后续任何 sle_uart_start_scan() 调用均被拦截。
- */
+/** 暂停 SLE 扫描（P3: 传输期间） */
 void sle_uart_pause_scan(void)
 {
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
@@ -492,10 +431,7 @@ void sle_uart_pause_scan(void)
 #endif
 }
 
-/**
- * @brief  恢复 SLE 扫描（P5: FC 传输结束后）
- * @note   清除 g_scan_paused 标记后调用 sle_uart_start_scan()。
- */
+/** 恢复 SLE 扫描（P5: FC 传输结束后） */
 void sle_uart_resume_scan(void)
 {
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
@@ -504,30 +440,16 @@ void sle_uart_resume_scan(void)
     sle_uart_start_scan();
 }
 
-/**
- * @brief  启动 SLE 设备扫描
- * @note   处理步骤:
- *         1. Mesh 模式下检查 g_scan_paused，若为 true 直接返回
- *         2. 先 sle_stop_seek() 清理残留扫描（标记为清理性停止）
- *         3. 等待 50ms 确保停止完成
- *         4. 配置扫描参数并启动
- *         P12: filter_duplicates 必须关闭，因为 SLE 控制器的 duplicate
- *              cache 在 stop/start 间不清除，会导致网络孤岛。
- */
+/** 启动 SLE 设备扫描 */
 void sle_uart_start_scan(void)
 {
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
-    /* P5: FC 传输期间, 阻止所有扫描启动 (包括主循环周期扫描
-     * 和连接/断连回调中的扫描重启), 只有 sle_uart_resume_scan()
-     * 能清除标记并真正恢复扫描 */
+    /* P5: FC 传输期间, 阻止所有扫描启动 (包括主循环周期扫描 */
     if (g_scan_paused) {
         return;
     }
 #endif
-    /* 先停止可能残留的扫描, 确保干净状态
-     * 标记为清理性停止, seek_disable_cbk 不会触发连接
-     * 只有 seek 真正在运行时才调用 sle_stop_seek，
-     * 避免对已停止的 seek 再次 stop 产生 error=20 回调及 OAL id=3 内存泄漏 */
+    /* 先停止可能残留的扫描, 确保干净状态 */
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
     g_seek_stop_to_connect = false;
     if (g_seek_running) {
@@ -542,9 +464,7 @@ void sle_uart_start_scan(void)
 
     sle_seek_param_t param = { 0 };
     param.own_addr_type = 0;
-    param.filter_duplicates = 0;    /* P12: 必须关闭! SLE控制器的 duplicate cache 在
-                                     * stop/start 间不清除, 导致已见设备永远不再上报,
-                                     * 造成网络孤岛. is_neighbor() 已做软件去重. */
+    param.filter_duplicates = 0;    /* P12: 必须关闭! SLE控制器的 duplicate cache 在 */
     param.seek_filter_policy = 0;
     param.seek_phys = 1;
     param.seek_type[0] = 1;
@@ -557,12 +477,7 @@ void sle_uart_start_scan(void)
 #endif
 }
 
-/**
- * @brief  SLE 使能完成回调
- * @param  status  操作状态码
- * @note   非 Mesh 模式: 自行初始化并启动扫描。
- *         Mesh 模式: 由 Server 端统一初始化，此处不做任何动作。
- */
+/** SLE 使能完成回调 */
 static void sle_uart_client_sample_sle_enable_cbk(errcode_t status)
 {
     osal_printk("sle enable: %d.\r\n", status);
@@ -573,10 +488,7 @@ static void sle_uart_client_sample_sle_enable_cbk(errcode_t status)
 #endif
 }
 
-/**
- * @brief  扫描启动回调
- * @param  status  操作状态码，非 0 表示失败
- */
+/** 扫描启动回调 */
 static void sle_uart_client_sample_seek_enable_cbk(errcode_t status)
 {
     if (status != 0) {
@@ -584,20 +496,7 @@ static void sle_uart_client_sample_seek_enable_cbk(errcode_t status)
     }
 }
 
-/* ===================================================================
- *  扫描结果回调 —— Mesh 模式增加重复连接检查
- *
- *  此回调是 Client 的核心决策函数，按顺序执行以下检查：
- *  1. 连接数上限 / 名称匹配 / 数据有效性
- *  2. [仅Mesh] Mesh 地址解析与校验
- *  3. [仅Mesh] 邻居去重（SLE 地址 + mesh_addr 双维度）
- *  4. [仅Mesh] 连接白名单过滤
- *  5. [仅Mesh] P3 地址大小约定（小做 Client，大做 Server）
- *  6. [仅Mesh] 出站超时保护 / 退避检查
- *  7. [仅Mesh] 路由可达性检查（P9）
- *  8. [仅Mesh] P8-B 客户端连接数上限预检
- *  9. 记录远端地址并停止扫描（待 seek_disable_cbk 发起连接）
- * =================================================================== */
+/* 扫描结果回调 —— Mesh 模式增加重复连接检查 */
 static void sle_uart_client_sample_seek_result_info_cbk(sle_seek_result_info_t *seek_result_data)
 {
     if (seek_result_data == NULL) {
@@ -637,6 +536,23 @@ static void sle_uart_client_sample_seek_result_info_cbk(sle_seek_result_info_t *
         if (remote_mesh_addr == g_mesh_node_addr) {
             return; /* 是自己, 跳过 */
         }
+
+        /* 记录本地扫描可见节点，供全局重构 PREPARE 使用。 */
+        mesh_visible_record(remote_mesh_addr);
+    }
+
+    bool force_target_mode = false;
+    uint32_t now_ms = osal_get_tick_ms();
+    if (g_forced_connect_target != MESH_ADDR_UNASSIGNED) {
+        if (now_ms >= g_forced_connect_until_ms) {
+            g_forced_connect_target = MESH_ADDR_UNASSIGNED;
+            g_forced_connect_until_ms = 0;
+        } else {
+            force_target_mode = true;
+        }
+    }
+    if (force_target_mode && remote_mesh_addr != g_forced_connect_target) {
+        return;
     }
 
     /* 已经是邻居, 静默跳过 (不再打印, 避免刷屏) */
@@ -644,13 +560,12 @@ static void sle_uart_client_sample_seek_result_info_cbk(sle_seek_result_info_t *
         return;
     }
 
-    /* P5: 补充 mesh_addr 维度的邻居去重.
-     * 问题: Server 连接存储的是对方的 client 连接地址, 与广播地址不同,
-     * 导致上面的 SLE 地址比对 miss. 这里用 mesh_addr 兜底,
-     * 彻底防止对已连接邻居发起重复 outgoing 连接. */
+    /* P5: 补充 mesh_addr 维度的邻居去重. */
     if (remote_mesh_addr != 0 && mesh_transport_is_direct_neighbor(remote_mesh_addr)) {
         return;
     }
+
+    /* 方向切换: 父节点主动连子节点, 扫描阶段不再执行“首选父节点”过滤。 */
 
     /* P2 测试: 连接白名单过滤 (强制拓扑, 静默跳过) */
 #if (MESH_CONNECT_FILTER_ADDR != 0x0000)
@@ -659,57 +574,54 @@ static void sle_uart_client_sample_seek_result_info_cbk(sle_seek_result_info_t *
     }
 #endif
 
-    /* P3: 连接去重 — 约定地址小的做 Client, 大的做 Server.
-     * 如果对方地址比我小, 应由对方主动连我, 我不连它. 静默跳过.
-     * 例外: 当 FILTER 明确指定了目标时, 无论地址大小都强制连接
-     *       (用于构造菱形等非线性拓扑)
-     *
-     * P3-Fallback: 两种触发条件 (满足其一即放宽):
-     *   1. 启动初期: 超过 MESH_P3_FALLBACK_TIMEOUT_MS 且唯一邻居 < 2
-     *   2. 分区检测: 唯一邻居在过去 PARTITION_HEAL_TIMEOUT 内持续 < 3,
-     *      说明网络可能已分裂, 需要主动向小地址节点发起连接来修复分区.
-     * P22b: 使用唯一邻居计数 (去重), 避免双向连接虚高邻居数. */
+    /* P3: 连接去重（方向切换版）— 优先连接“比自己更远离根”的节点。 */
     uint16_t my_addr = g_mesh_node_addr;
 #if (MESH_CONNECT_FILTER_ADDR == 0x0000)
-    if (remote_mesh_addr != 0 && remote_mesh_addr < my_addr) {
-        /* 检查回退条件 */
-        static uint32_t s_p3_first_check_ms = 0;
-        static uint32_t s_last_nbr_sufficient_ms = 0;  /* 上次邻居 >= 3 的时间 */
-        uint32_t now_ms = osal_get_tick_ms();
-        if (s_p3_first_check_ms == 0) {
-            s_p3_first_check_ms = now_ms;
-            if (s_p3_first_check_ms == 0) s_p3_first_check_ms = 1;
-            s_last_nbr_sufficient_ms = now_ms;
-        }
-        uint32_t elapsed = now_ms - s_p3_first_check_ms;
-        /* P22b: 使用唯一邻居数而非连接数, 双向连接不重复计算 */
-        uint8_t nbr_count = mesh_transport_get_unique_neighbor_count();
+    if (!force_target_mode && remote_mesh_addr != 0) {
+        uint16_t root_addr = mesh_get_root_addr();
+        uint8_t my_root_hop = (root_addr != MESH_ADDR_UNASSIGNED) ? mesh_route_get_hop_count(root_addr) : 0xFF;
+        uint8_t remote_root_hop = mesh_route_get_hop_count(remote_mesh_addr);
 
-        /* 跟踪邻居充足的最近时间点 */
-        if (nbr_count >= 3) {
-            s_last_nbr_sufficient_ms = now_ms;
-        }
+        /* 已知两侧根跳数时，仅允许向更远节点发起（父->子）。 */
+        if (root_addr != MESH_ADDR_UNASSIGNED && my_root_hop != 0xFF && remote_root_hop != 0xFF) {
+            if (remote_root_hop <= my_root_hop) {
+                return;
+            }
+        } else if (remote_mesh_addr < my_addr) {
+            /* 根跳数未知时沿用原 P3 回退策略，避免初期全拒绝连接。 */
+            static uint32_t s_p3_first_check_ms = 0;
+            static uint32_t s_last_nbr_sufficient_ms = 0;  /* 上次邻居 >= 3 的时间 */
+            uint32_t now_ms = osal_get_tick_ms();
+            if (s_p3_first_check_ms == 0) {
+                s_p3_first_check_ms = now_ms;
+                if (s_p3_first_check_ms == 0) s_p3_first_check_ms = 1;
+                s_last_nbr_sufficient_ms = now_ms;
+            }
+            uint32_t elapsed = now_ms - s_p3_first_check_ms;
+            /* P22b: 使用唯一邻居数而非连接数, 双向连接不重复计算 */
+            uint8_t nbr_count = mesh_transport_get_unique_neighbor_count();
 
-        /* 条件1: 启动初期邻居不足 */
-        bool startup_fallback = (elapsed >= MESH_P3_FALLBACK_TIMEOUT_MS && nbr_count < 2);
-        /* 条件2: 分区检测 — 邻居持续不足则尝试自愈 */
-        bool partition_fallback = (elapsed >= MESH_PARTITION_HEAL_TIMEOUT_MS &&
-                                   nbr_count < 3 &&
-                                   (now_ms - s_last_nbr_sufficient_ms) >= MESH_PARTITION_HEAL_TIMEOUT_MS);
+            /* 跟踪邻居充足的最近时间点 */
+            if (nbr_count >= 3) {
+                s_last_nbr_sufficient_ms = now_ms;
+            }
 
-        if (!startup_fallback && !partition_fallback) {
-            return;  /* 正常模式: 跳过小地址 */
+            bool startup_fallback = (elapsed >= MESH_P3_FALLBACK_TIMEOUT_MS && nbr_count < 2);
+            bool partition_fallback = (elapsed >= MESH_PARTITION_HEAL_TIMEOUT_MS &&
+                                       nbr_count < 3 &&
+                                       (now_ms - s_last_nbr_sufficient_ms) >= MESH_PARTITION_HEAL_TIMEOUT_MS);
+
+            if (!startup_fallback && !partition_fallback) {
+                return;
+            }
+            if (g_outgoing_pending || backoff_should_skip(seek_result_data->addr.addr)) {
+                return;
+            }
+            osal_printk("%s P3 fallback: connect to 0x%04X (nbrs=%d, %s, wait=%lus)\r\n",
+                        SLE_UART_CLIENT_LOG, remote_mesh_addr, nbr_count,
+                        partition_fallback ? "partition-heal" : "startup",
+                        (unsigned long)(elapsed / 1000));
         }
-        /* Fallback 激活, 但要先检查是否真的能发起连接,
-         * 避免在 outgoing_pending/backoff 期间反复打印日志 */
-        if (g_outgoing_pending || backoff_should_skip(seek_result_data->addr.addr)) {
-            return;  /* 当前无法连接, 静默跳过 */
-        }
-        /* 真正要连了才打印一次 */
-        osal_printk("%s P3 fallback: connect to 0x%04X (nbrs=%d, %s, wait=%lus)\r\n",
-                    SLE_UART_CLIENT_LOG, remote_mesh_addr, nbr_count,
-                    partition_fallback ? "partition-heal" : "startup",
-                    (unsigned long)(elapsed / 1000));
     }
 #endif
 
@@ -731,38 +643,37 @@ static void sle_uart_client_sample_seek_result_info_cbk(sle_seek_result_info_t *
         return;
     }
     /* P4: 连接退避检查 — 如果最近连接该目标反复失败, 暂不重试 */
-    /* P6: 如果已放弃的设备仍在广播, 说明它可能 reboot 了或 SLE 状态已变化, 重置退避.
-     * 冲突条目也参与重置: 虽然冲突曾是 conn_id 串台导致, 但长时间后
-     * SLE 协议栈内部 conn_id 分配状态已变化, 之前冲突的节点可能不再冲突.
-     * 永久拒绝冲突节点会导致长时间运行后网络分裂无法自愈. */
+    /* P6: 如果已放弃的设备仍在广播, 说明它可能 reboot 了或 SLE 状态已变化, 重置退避. */
     {
         mesh_backoff_entry_t *be = backoff_find(seek_result_data->addr.addr);
         if (be != NULL && be->fail_count >= MESH_BACKOFF_GIVEUP) {
+            /* Fix-Backoff: 冲突导致的 give-up 不完全重置 conflict_count。 */
+            bool was_conflict_giveup = (be->conflict_count >= MESH_CONNID_CONFLICT_GIVEUP);
             osal_printk("%s backoff reset: scanned alive [%02x:%02x], was given up"
-                        " (conflicts=%d)\r\n",
+                        " (conflicts=%d, type=%s)\r\n",
                         SLE_UART_CLIENT_LOG,
                         seek_result_data->addr.addr[4],
                         seek_result_data->addr.addr[5],
-                        be->conflict_count);
+                        be->conflict_count,
+                        was_conflict_giveup ? "conflict" : "normal");
             be->fail_count = 0;
-            be->conflict_count = 0;
+            if (was_conflict_giveup) {
+                be->conflict_count = be->conflict_count / 2;  /* 保留一半冲突记忆 */
+            } else {
+                be->conflict_count = 0;
+            }
             be->next_retry_ms = 0;
             be->connecting = false;
         }
     }
-    if (backoff_should_skip(seek_result_data->addr.addr)) {
+    if (!force_target_mode && backoff_should_skip(seek_result_data->addr.addr)) {
         return;
     }
 
-    /* P9: 当邻居足够且目标已可通过路由中继到达时, 跳过直连.
-     * 这避免了不必要的 outgoing 连接触发 SLE 协议栈的 conn_id 串台 bug,
-     * 从而防止假 disconnect 事件破坏既有连接的稳定性.
-     * 阈值从 2 提升到 3: 仅有 2 个邻居的节点仍应尝试建立更多直连,
-     * 以提供网络冗余度, 防止单点故障导致分裂后无法自愈.
-     * P22b: 使用去重后的唯一邻居数, 避免双向连接导致虚高计数 */
+    /* P9: 当邻居足够且目标已可通过路由中继到达时, 跳过直连. */
     {
         uint8_t nbr_count = mesh_transport_get_unique_neighbor_count();
-        if (nbr_count >= 3 && remote_mesh_addr != 0) {
+        if (!force_target_mode && nbr_count >= 3 && remote_mesh_addr != 0) {
             uint16_t relay_hop = mesh_route_lookup(remote_mesh_addr);
             if (relay_hop != MESH_ADDR_UNASSIGNED) {
                 /* 目标已可经路由中继到达, 且邻居充足, 无需建立直连 */
@@ -771,16 +682,7 @@ static void sle_uart_client_sample_seek_result_info_cbk(sle_seek_result_info_t *
         }
     }
 
-    /* ============================================================
-     *  P8-B fix: 提前检查 client 连接数上限
-     *
-     *  旧逻辑: 在 seek_disable_cbk (停止扫描后) 才检查,
-     *  导致 "will connect → stop scan → P8-B skip → start scan"
-     *  死循环, 每个扫描周期都重复, 数百条日志刷屏.
-     *
-     *  修复: 在此处 (扫描仍在运行) 就检查, 命中则静默跳过.
-     *  扫描继续运行不受影响, 彻底消除 stop/start 循环.
-     * ============================================================ */
+    /* P8-B fix: 提前检查 client 连接数上限 */
     {
         uint8_t active_clients = mesh_transport_get_client_conn_count();
         if (active_clients >= MESH_OUTGOING_SAFE_CLIENT_LIMIT) {
@@ -798,11 +700,12 @@ static void sle_uart_client_sample_seek_result_info_cbk(sle_seek_result_info_t *
     }
 #endif
 
-    osal_printk("%s will connect [%02x:%02x:%02x:%02x:%02x:%02x]\r\n",
+    osal_printk("%s will connect [%02x:%02x:%02x:%02x:%02x:%02x]%s\r\n",
                 SLE_UART_CLIENT_LOG,
                 seek_result_data->addr.addr[0], seek_result_data->addr.addr[1],
                 seek_result_data->addr.addr[2], seek_result_data->addr.addr[3],
-                seek_result_data->addr.addr[4], seek_result_data->addr.addr[5]);
+                seek_result_data->addr.addr[4], seek_result_data->addr.addr[5],
+                force_target_mode ? " (forced)" : "");
     (void)memcpy_s(&g_sle_uart_remote_addr, sizeof(sle_addr_t),
                    &seek_result_data->addr, sizeof(sle_addr_t));
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
@@ -811,15 +714,7 @@ static void sle_uart_client_sample_seek_result_info_cbk(sle_seek_result_info_t *
     sle_stop_seek();
 }
 
-/**
- * @brief  扫描停止回调 —— 在扫描停止后决定是否发起连接
- * @param  status  sle_stop_seek 的返回状态
- * @note   Mesh 模式:
- *         - 只有 g_seek_stop_to_connect == true 时才发起连接
- *         - P8-B 安全网: 发起前再次检查客户端连接数上限
- *         - 记录出站连接地址并调用 sle_connect_remote_device
- *         非 Mesh 模式: 直接发起连接
- */
+/** 扫描停止回调 —— 在扫描停止后决定是否发起连接 */
 static void sle_uart_client_sample_seek_disable_cbk(errcode_t status)
 {
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
@@ -830,8 +725,7 @@ static void sle_uart_client_sample_seek_disable_cbk(errcode_t status)
     }
 
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
-    /* 只有在"找到目标后停止"的情况下才发起连接
-     * 清理性停止 (sle_uart_start_scan 中调用) 不触发连接 */
+    /* 只有在"找到目标后停止"的情况下才发起连接 */
     if (!g_seek_stop_to_connect) {
         return;
     }
@@ -842,12 +736,7 @@ static void sle_uart_client_sample_seek_disable_cbk(errcode_t status)
         return;
     }
 
-    /* ============================================================
-     *  P8-B: conn_id 冲突防护 — 发起前预检 (保险层)
-     *
-     *  主检查已提前到 seek_result_info_cbk, 此处为双重保险.
-     *  命中时不重启扫描 — 等主循环的周期性扫描触发, 避免死循环.
-     * ============================================================ */
+    /* P8-B: conn_id 冲突防护 — 发起前预检 (保险层) */
     {
         uint8_t active_clients = mesh_transport_get_client_conn_count();
         if (active_clients >= MESH_OUTGOING_SAFE_CLIENT_LIMIT) {
@@ -878,9 +767,7 @@ static void sle_uart_client_sample_seek_disable_cbk(errcode_t status)
 #endif
 }
 
-/**
- * @brief  注册扫描相关回调（enable / seek_enable / seek_result / seek_disable）
- */
+/** 注册扫描相关回调（enable / seek_enable / seek_result / seek_disable） */
 static void sle_uart_client_sample_seek_cbk_register(void)
 {
     g_sle_uart_seek_cbk.sle_enable_cb = sle_uart_client_sample_sle_enable_cbk;
@@ -890,22 +777,10 @@ static void sle_uart_client_sample_seek_cbk_register(void)
     sle_announce_seek_register_callbacks(&g_sle_uart_seek_cbk);
 }
 
-/* ===================================================================
- *  非 Mesh 模式: 原有连接状态回调
- *  Mesh 模式下连接回调由 Server 统一注册，此处不编译
- * =================================================================== */
+/* 非 Mesh 模式: 原有连接状态回调 */
 #if !defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
 
-/**
- * @brief  [非 Mesh] 连接状态变更回调
- * @param  conn_id      连接 ID
- * @param  addr         对端地址
- * @param  conn_state   当前连接状态（CONNECTED / DISCONNECTED / NONE）
- * @param  pair_state   配对状态（未使用）
- * @param  disc_reason  断开原因
- * @note   CONNECTED: 记录 conn_id、发起 MTU 交换、递增连接数
- *         DISCONNECTED: 从列表移除 conn_id、重新扫描
- */
+/** [非 Mesh] 连接状态变更回调 */
 static void sle_uart_client_sample_connect_state_changed_cbk(uint16_t conn_id, const sle_addr_t *addr,
                                                              sle_acb_state_t conn_state,
                                                              sle_pair_state_t pair_state,
@@ -947,13 +822,7 @@ static void sle_uart_client_sample_connect_state_changed_cbk(uint16_t conn_id, c
     }
 }
 
-/**
- * @brief  [非 Mesh] 配对完成回调
- * @param  conn_id  连接 ID
- * @param  addr     对端地址
- * @param  status   配对结果，0 = 成功
- * @note   配对成功后发起 MTU 交换请求
- */
+/** [非 Mesh] 配对完成回调 */
 static void sle_uart_client_sample_pair_complete_cbk(uint16_t conn_id, const sle_addr_t *addr, errcode_t status)
 {
     osal_printk("%s pair complete conn_id:%d, addr:%02x***%02x%02x\r\n", SLE_UART_CLIENT_LOG, conn_id,
@@ -966,9 +835,7 @@ static void sle_uart_client_sample_pair_complete_cbk(uint16_t conn_id, const sle
     }
 }
 
-/**
- * @brief  [非 Mesh] 注册连接状态回调（connect_state_changed + pair_complete）
- */
+/** [非 Mesh] 注册连接状态回调（connect_state_changed + pair_complete） */
 static void sle_uart_client_sample_connect_cbk_register(void)
 {
     g_sle_uart_connect_cbk.connect_state_changed_cb = sle_uart_client_sample_connect_state_changed_cbk;
@@ -977,24 +844,10 @@ static void sle_uart_client_sample_connect_cbk_register(void)
 }
 #endif /* !CONFIG_SAMPLE_SUPPORT_SLE_MESH */
 
-/* ===================================================================
- *  Mesh 模式: 出站连接检查 & 事件处理函数
- *
- *  这些函数由 Server 的统一连接回调调用，
- *  不由 Client 自己注册。具体流程:
- *    1. Server 回调收到 CONNECTED 事件
- *    2. 调用 sle_uart_client_check_outgoing() 判断方向
- *    3. 匹配 → 调用 client_on_connected()
- *       不匹配 → 调用 server_on_connected()
- * =================================================================== */
+/* Mesh 模式: 出站连接检查 & 事件处理函数 */
 #if defined(CONFIG_SAMPLE_SUPPORT_SLE_MESH)
 
-/**
- * @brief  检查某个连接是否是本节点主动发起的出站连接
- * @param  addr  连接回调中收到的对端 SLE 地址
- * @return true  = Client 出站连接（内部会清除 pending 标记）
- *         false = Server 入站连接（或无 pending）
- */
+/** 检查某个连接是否是本节点主动发起的出站连接 */
 bool sle_uart_client_check_outgoing(const sle_addr_t *addr)
 {
     if (!g_outgoing_pending || addr == NULL) {
@@ -1010,12 +863,7 @@ bool sle_uart_client_check_outgoing(const sle_addr_t *addr)
     return false;
 }
 
-/**
- * @brief  P8-B: Server 连接建立通知 —— 停止对该地址的 outgoing 重试
- * @param  addr  对方通过 Server 方向连入时的 SLE 地址
- * @note   当对方已通过 Server 方向连入，Client 无需再发起 outgoing，
- *         清除退避表中对应条目以避免无意义的重试。
- */
+/** P8-B: Server 连接建立通知 —— 停止对该地址的 outgoing 重试 */
 void sle_uart_client_on_server_neighbor(const sle_addr_t *addr)
 {
     if (addr == NULL) return;
@@ -1027,17 +875,7 @@ void sle_uart_client_on_server_neighbor(const sle_addr_t *addr)
     }
 }
 
-/**
- * @brief  [Mesh] Client 端连接建立处理（由 Server 统一回调调用）
- * @param  conn_id  新建立的连接 ID
- * @param  addr     对端 SLE 地址
- * @note   处理步骤:
- *         1. 记录连接时间和地址（闪断检测用）
- *         2. 加入 conn_id 列表、发起 MTU 交换
- *         3. 通知 mesh_transport 新邻居上线
- *         4. 从重连列表中移除该地址
- *         5. 若连接数未满则继续扫描
- */
+/** [Mesh] Client 端连接建立处理（由 Server 统一回调调用） */
 void sle_uart_client_on_connected(uint16_t conn_id, const sle_addr_t *addr)
 {
     osal_printk("%s client_on_connected conn_id=%d\r\n", SLE_UART_CLIENT_LOG, conn_id);
@@ -1074,19 +912,7 @@ void sle_uart_client_on_connected(uint16_t conn_id, const sle_addr_t *addr)
     }
 }
 
-/**
- * @brief  [Mesh] Client 端连接断开处理（由 Server 统一回调调用）
- * @param  conn_id    断开的连接 ID
- * @param  disc_addr  断开事件中携带的对端地址
- * @note   处理步骤:
- *         1. P11: 检查 conn_id 在 transport 中是否为 SERVER 角色
- *            — 若是，说明是失败的 CLIENT 出站复用了 SERVER 的 conn_id，
- *              只清理出站状态，不动 transport 表
- *         2. P4: 地址校验 —— 比较 disc_addr 与 transport 中该 conn_id 的注册地址
- *            — 不匹配则为“假 disconnect”，不动 transport，不删邻居
- *         3. 退避决策: 区分普通失败 / conn_id 冲突 / 迟到 MISMATCH / 闪断
- *         4. 正常断开: 记录重连、通知 transport、移除 conn_id、重新扫描
- */
+/** [Mesh] Client 端连接断开处理（由 Server 统一回调调用） */
 void sle_uart_client_on_disconnected(uint16_t conn_id, const sle_addr_t *disc_addr)
 {
     osal_printk("%s client_on_disconnected conn_id=%d addr=%02x:%02x\r\n",
@@ -1094,22 +920,11 @@ void sle_uart_client_on_disconnected(uint16_t conn_id, const sle_addr_t *disc_ad
                 disc_addr ? disc_addr->addr[4] : 0xFF,
                 disc_addr ? disc_addr->addr[5] : 0xFF);
 
-    /* ============================================================
-     *  P4 关键修复: conn_id 地址校验
-     *
-     *  问题: SLE 协议栈对失败的出站连接尝试报的 disconnect 事件
-     *  可能复用了已有连接的 conn_id. 如果不校验, 就会误删
-     *  还活着的邻居, 导致 "能收不能发".
-     *
-     *  方案: 比较 disconnect 的 addr 与传输表中该 conn_id
-     *  注册的邻居 addr, 不匹配则只清理出站状态, 不动传输表.
-     * ============================================================ */
+    /* P4 关键修复: conn_id 地址校验 */
     bool addr_mismatch = false;
     mesh_conn_entry_t *entry = mesh_transport_find_by_conn_id(conn_id);
 
-    /* P11: 如果 transport 中该 conn_id 是 SERVER 角色, 说明这个 disconnect
-     * 是失败的 CLIENT 出站连接复用了 SERVER 的 conn_id.
-     * 不应该当作 CLIENT 断开来处理 — 直接清理出站状态即可. */
+    /* P11: 如果 transport 中该 conn_id 是 SERVER 角色, 说明这个 disconnect */
     if (entry != NULL && entry->role == MESH_ROLE_SERVER) {
         osal_printk("%s P11: conn_id=%d is SERVER, ignoring CLIENT disconnect event\r\n",
                     SLE_UART_CLIENT_LOG, conn_id);
@@ -1138,8 +953,7 @@ void sle_uart_client_on_disconnected(uint16_t conn_id, const sle_addr_t *disc_ad
     /* P4 + P8-B: 退避决策 — 处理出站失败, 区分普通失败和 conn_id 冲突 */
     if (g_outgoing_pending) {
         if (addr_mismatch) {
-            /* P8-B: 出站连接触发了已有连接的虚假 disconnect — conn_id 冲突!
-             * 使用更激进的退避, 避免反复冲击已有连接 */
+            /* P8-B: 出站连接触发了已有连接的虚假 disconnect — conn_id 冲突! */
             backoff_record_conflict(g_outgoing_addr.addr);
         } else {
             /* 普通出站连接失败 */
@@ -1151,8 +965,7 @@ void sle_uart_client_on_disconnected(uint16_t conn_id, const sle_addr_t *disc_ad
         g_last_outgoing_done_ms = osal_get_tick_ms();
         g_outgoing_pending = false;
     } else if (addr_mismatch && g_last_outgoing_done_ms > 0) {
-        /* P9: 迟到的 MISMATCH disconnect — outgoing 已超时但 SLE 栈的假断开
-         * 事件延迟到达. 仍需记录为冲突, 否则冲突退避永远不触发. */
+        /* P9: 迟到的 MISMATCH disconnect — outgoing 已超时但 SLE 栈的假断开 */
         uint32_t since_outgoing = osal_get_tick_ms() - g_last_outgoing_done_ms;
         if (since_outgoing < MESH_LATE_DISCONNECT_WINDOW_MS) {
             osal_printk("%s P9: late MISMATCH %lums after outgoing, record conflict\r\n",
@@ -1203,13 +1016,7 @@ void sle_uart_client_on_disconnected(uint16_t conn_id, const sle_addr_t *disc_ad
     sle_uart_start_scan();
 }
 
-/**
- * @brief  [Mesh] Client 端配对完成处理
- * @param  conn_id  连接 ID
- * @param  addr     对端地址（未使用）
- * @param  status   配对结果，0 = 成功
- * @note   配对成功后发起 MTU 交换请求，触发后续服务发现流程
- */
+/** [Mesh] Client 端配对完成处理 */
 void sle_uart_client_on_pair_complete(uint16_t conn_id, const sle_addr_t *addr, errcode_t status)
 {
     osal_printk("%s client pair complete conn_id:%d status:%x\r\n", SLE_UART_CLIENT_LOG, conn_id, status);
@@ -1224,23 +1031,9 @@ void sle_uart_client_on_pair_complete(uint16_t conn_id, const sle_addr_t *addr, 
 
 #endif /* CONFIG_SAMPLE_SUPPORT_SLE_MESH */
 
-/* ===================================================================
- *  SSAPC 回调函数 —— MTU 交换、服务发现、属性查找、写确认
- *
- *  流程: exchange_info → find_structure → find_property → 就绪
- *  写数据时: ssapc_write_req → write_cfm_cb 确认
- * =================================================================== */
+/* SSAPC 回调函数 —— MTU 交换、服务发现、属性查找、写确认 */
 
-/**
- * @brief  MTU 交换完成回调
- * @param  client_id  SSAP 客户端实例 ID
- * @param  conn_id    连接 ID
- * @param  param      交换结果（包含協商后的 MTU 大小）
- * @param  status     操作状态码
- * @note   成功后自动发起服务发现 (ssapc_find_structure)。
- *         P11: 失败时会重试最多 MESH_EXCHANGE_INFO_RETRY_MAX 次，
- *         重试耗尽则标记该连接为僵尸。
- */
+/** MTU 交换完成回调 */
 static void sle_uart_client_sample_exchange_info_cbk(uint8_t client_id, uint16_t conn_id,
     ssap_exchange_info_t *param, errcode_t status)
 {
@@ -1282,13 +1075,7 @@ static void sle_uart_client_sample_exchange_info_cbk(uint8_t client_id, uint16_t
     ssapc_find_structure(0, conn_id, &find_param);
 }
 
-/**
- * @brief  服务发现回调 —— 缓存服务的 start_hdl / end_hdl / uuid
- * @param  client_id  SSAP 客户端实例 ID
- * @param  conn_id    连接 ID
- * @param  service    发现的服务信息
- * @param  status     操作状态码
- */
+/** 服务发现回调 —— 缓存服务的 start_hdl / end_hdl / uuid */
 static void sle_uart_client_sample_find_structure_cbk(uint8_t client_id, uint16_t conn_id,
     ssapc_find_service_result_t *service, errcode_t status)
 {
@@ -1301,13 +1088,7 @@ static void sle_uart_client_sample_find_structure_cbk(uint8_t client_id, uint16_
     memcpy_s(&g_sle_uart_find_service_result.uuid, sizeof(sle_uuid_t), &service->uuid, sizeof(sle_uuid_t));
 }
 
-/**
- * @brief  属性发现回调 —— 记录属性 handle，用于后续写操作
- * @param  client_id  SSAP 客户端实例 ID
- * @param  conn_id    连接 ID
- * @param  property   发现的属性信息（handle）
- * @param  status     操作状态码
- */
+/** 属性发现回调 —— 记录属性 handle，用于后续写操作 */
 static void sle_uart_client_sample_find_property_cbk(uint8_t client_id, uint16_t conn_id,
     ssapc_find_property_result_t *property, errcode_t status)
 {
@@ -1317,13 +1098,7 @@ static void sle_uart_client_sample_find_property_cbk(uint8_t client_id, uint16_t
     g_sle_uart_send_param.type = SSAP_PROPERTY_TYPE_VALUE;
 }
 
-/**
- * @brief  服务发现完成回调（所有服务/属性枚举结束）
- * @param  client_id        SSAP 客户端实例 ID
- * @param  conn_id          连接 ID
- * @param  structure_result 发现结果类型
- * @param  status           操作状态码
- */
+/** 服务发现完成回调（所有服务/属性枚举结束） */
 static void sle_uart_client_sample_find_structure_cmp_cbk(uint8_t client_id, uint16_t conn_id,
     ssapc_find_structure_result_t *structure_result, errcode_t status)
 {
@@ -1332,15 +1107,7 @@ static void sle_uart_client_sample_find_structure_cmp_cbk(uint8_t client_id, uin
                 SLE_UART_CLIENT_LOG, client_id, status, structure_result->type);
 }
 
-/**
- * @brief  写操作确认回调
- * @param  client_id    SSAP 客户端实例 ID
- * @param  conn_id      连接 ID
- * @param  write_result 写结果（handle）
- * @param  status       操作状态码
- * @note   P7: 写失败时累加 send_fail_count，供僵尸连接检测用。
- *         写成功则重置 send_fail_count。
- */
+/** 写操作确认回调 */
 static void sle_uart_client_sample_write_cfm_cb(uint8_t client_id, uint16_t conn_id,
     ssapc_write_result_t *write_result, errcode_t status)
 {
@@ -1349,8 +1116,7 @@ static void sle_uart_client_sample_write_cfm_cb(uint8_t client_id, uint16_t conn
                     SLE_UART_CLIENT_LOG, conn_id, client_id, status, write_result->handle);
     }
 
-    /* P7: 异步写确认失败 (err_code != 0) — 连接可能坏死
-     * 累加 send_fail_count, 让 cleanup_stale() 快速检测到僵尸 */
+    /* P7: 异步写确认失败 (err_code != 0) — 连接可能坏死 */
     if (status != ERRCODE_SUCC) {
         mesh_conn_entry_t *entry = mesh_transport_find_by_conn_id(conn_id);
         if (entry != NULL && entry->send_fail_count < 255) {
@@ -1359,19 +1125,16 @@ static void sle_uart_client_sample_write_cfm_cb(uint8_t client_id, uint16_t conn
                         SLE_UART_CLIENT_LOG, conn_id, entry->send_fail_count);
         }
     } else {
-        /* 写确认成功 → 重置 */
+        /* 异步写确认成功 → 重置失败计数 + 更新活跃时间 */
         mesh_conn_entry_t *entry = mesh_transport_find_by_conn_id(conn_id);
         if (entry != NULL) {
             entry->send_fail_count = 0;
+            entry->last_active_ms = osal_get_tick_ms();
         }
     }
 }
 
-/**
- * @brief  注册 SSAPC 回调集合（exchange_info / find_structure / find_property / write_cfm / notification / indication）
- * @param  notification_cb  Notification 数据到达回调
- * @param  indication_cb    Indication 数据到达回调
- */
+/** 注册 SSAPC 回调集合（exchange_info / find_structure / find_property / write_cfm / notification / indica... */
 static void sle_uart_client_sample_ssapc_cbk_register(ssapc_notification_callback notification_cb,
                                                       ssapc_notification_callback indication_cb)
 {
@@ -1385,24 +1148,9 @@ static void sle_uart_client_sample_ssapc_cbk_register(ssapc_notification_callbac
     ssapc_register_callbacks(&g_sle_uart_ssapc_cbk);
 }
 
-/* ===================================================================
- *  初始化入口
- *
- *  调用顺序:
- *  1. 注册扫描回调 (seek_cbk_register)
- *  2. 非 Mesh: 注册连接回调 (connect_cbk_register)
- *     Mesh: 跳过，由 Server 统一管理
- *  3. 注册 SSAPC 回调 (ssapc_cbk_register)
- *  4. 非 Mesh: 调用 enable_sle()
- *     Mesh: 跳过，由 Server 已完成 SLE 使能
- * =================================================================== */
+/* 初始化入口 */
 
-/**
- * @brief  初始化 SLE UART 客户端
- * @param  notification_cb  Notification 数据回调
- * @param  indication_cb    Indication 数据回调
- * @note   详见上方流程说明
- */
+/** 初始化 SLE UART 客户端 */
 void sle_uart_client_init(ssapc_notification_callback notification_cb, ssapc_indication_callback indication_cb)
 {
     (void)osal_msleep(1000);
@@ -1413,10 +1161,7 @@ void sle_uart_client_init(ssapc_notification_callback notification_cb, ssapc_ind
     /* 非Mesh模式: Client 自行注册连接回调 */
     sle_uart_client_sample_connect_cbk_register();
 #else
-    /* Mesh模式: 不注册连接回调!
-     * sle_connection_register_callbacks 是全局覆盖型,
-     * Server 端已注册统一回调, 这里不能再注册.
-     * Server 的统一回调通过 sle_uart_client_check_outgoing() 区分方向. */
+    /* Mesh模式: 不注册连接回调! */
     osal_printk("[SLE Client] mesh mode, connection callbacks managed by server\r\n");
 #endif
 

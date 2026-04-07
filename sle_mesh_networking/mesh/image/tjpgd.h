@@ -1,6 +1,4 @@
-/*----------------------------------------------------------------------------/
-/ TJpgDec - Tiny JPEG Decompressor R0.03 include file         (C)ChaN, 2021
-/----------------------------------------------------------------------------*/
+/* / TJpgDec - Tiny JPEG Decompressor R0.03 include file (C)ChaN, 2021 */
 #ifndef DEF_TJPGDEC
 #define DEF_TJPGDEC
 

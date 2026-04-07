@@ -1,35 +1,4 @@
-/**
- * @file  ble_gateway.c
- * @brief BLE 网关模块 —— SLE Mesh 图片传输系统的手机通信桥梁
- *
- * 本模块实现 BLE GATT Server，作为手机 APP 与 SLE Mesh 网络之间的桥梁。
- * 核心功能包括：
- *   1. BLE GATT 服务端：提供 TX (Notify, 0xFFE1) 和 RX (Write, 0xFFE2) 特征，
- *      手机通过 BLE 连接网关进行双向通信。
- *   2. 流控引擎 (Flow Control, FC)：基于 AIMD (加性增/乘性减) 拥塞控制算法，
- *      实现分段发送 + CHECKPOINT 确认 + 自适应窗口/延时，确保 Mesh 多跳传输可靠性。
- *   3. 图片缓存管理：APP 通过 BLE 将图片数据灌入网关本地缓存 (最大 48KB)，
- *      收到 END 帧后由流控引擎自主注入 Mesh 网络。
- *   4. ACK 代理模式 (v2.2)：网关本地快速回 ACK 给 APP，数据缓存后用流控引擎统一发送，
- *      消除逐包 RTT 累积，2 跳场景从 ~50s 降至 ~10s。
- *   5. Turbo 模式 (O2)：传输期间切换到快速连接间隔，并广播通知中继节点同步切换。
- *   6. 全网拓扑收集：通过广播/响应机制收集邻居和路由节点信息，上报给 APP。
- *
- * 流控状态机 (FC State Machine):
- *   FC_IDLE → FC_START_WAIT → FC_SENDING ⇄ FC_WAIT_CHKPT
- *   → FC_SEND_END → FC_WAIT_RESULT → FC_IDLE (成功)
- *                                   → FC_RETRANSMIT → FC_SEND_END (补包)
- *
- * 版本演进：
- *   v2.0 - 新增自适应流控引擎，DATA 缓存后统一发送，CHECKPOINT 动态窗口/延时
- *   v2.1 - 新增 xfer_mode：0=FAST(流控), 1=ACK(逐包确认)
- *          START 帧新增 XFER 字节: AA 04 DST(2) TOTAL(2) PKT(2) W(2) H(2) MODE(1) XFER(1)
- *   v2.2 - ACK 代理加速：网关本地回 ACK + 缓存 + 流控引擎
- *          APP 感知逐包确认 (本地快速ACK)，Mesh 层走 FAST 模式流控
- *
- * @note 本文件基于 SDK ble_uart_server.c 改写，适配 SLE Mesh 网关场景。
- *       放置于 sle_mesh_networking/mesh/ 目录下。
- */
+/** BLE 网关模块 —— SLE Mesh 图片传输系统的手机通信桥梁 */
 #include "osal_addr.h"
 #include "osal_debug.h"
 #include "soc_osal.h"
@@ -40,6 +9,7 @@
 #include "bts_gatt_server.h"
 #include "bts_le_gap.h"
 #include "ble_gateway.h"
+#include "mesh_api.h"
 #include "mesh_config.h"
 #include "mesh_route.h"
 #include "mesh_transport.h"
@@ -47,27 +17,10 @@
 #include "epaper.h"            /* epaper_trigger_mesh_image() for gateway self display */
 #include "image_receiver.h"    /* image_receiver_load_direct() for O10 self-send */
 
-/* =====================================================================
- *  P1: 日志抑制全局标志
- *  流控传输期间置 true，抑制 Mesh 层冗余日志输出，避免串口带宽被日志占满。
- *  传输完成/中止后恢复为 false。其他模块可直接检查此标志决定是否打印日志。
- * ===================================================================== */
+/* P1: 日志抑制全局标志 */
 volatile bool g_mesh_log_suppress = false;
 
-/* =====================================================================
- *  WiFi FC 转发支持
- *  WiFi 服务器任务通过 ble_gateway_wifi_setup_fc() 填充 g_img_cache 并设置
- *  g_wifi_fc_pending，主循环 ble_gateway_img_tick() 检测到后调用 fc_start()。
- *  结果通过 g_wifi_fc_result 返回给 WiFi 任务 (轮询)。
- * ===================================================================== */
-static volatile bool  g_wifi_fc_pending = false;  /**< WiFi 任务设置，主循环清除 */
-static volatile int8_t g_wifi_fc_result  = -1;    /**< -1=进行中, 0=OK, 1=FAIL */
-
-/* =====================================================================
- *  基础配置宏定义
- *  包含日志标签、BLE 广播参数、GATT UUID 及通用长度常量。
- *  根据实际硬件和应用场景调整广播间隔、服务数量等参数。
- * ===================================================================== */
+/* 基础配置宏定义 */
 #define BLE_GW_LOG              "[ble gw]"   /**< 日志前缀标签，便于过滤网关相关日志 */
 #define BLE_GW_SERVER_ID        2             /**< GATT Server ID，SDK 内部标识 */
 #define BLE_GW_ADV_HANDLE       0x01          /**< BLE 广播句柄，单广播实例使用 0x01 */
@@ -86,11 +39,7 @@ static volatile int8_t g_wifi_fc_result  = -1;    /**< -1=进行中, 0=OK, 1=FAI
 #define MAX_NAME_LENGTH         20            /**< BLE 广播名称最大长度 (字节) */
 #define EXT_ADV_DATA_LEN        251           /**< 扩展广播数据最大长度 (BLE 5.0 规范) */
 
-/* =====================================================================
- *  BLE 网关全局状态
- *  管理 GATT Server 连接状态、句柄、MTU 及广播配置。
- *  这些变量在 BLE 回调中更新，由主循环和流控引擎读取。
- * ===================================================================== */
+/* BLE 网关全局状态 */
 static uint8_t  g_gw_server_id = 0;           /**< GATTS 注册后返回的 Server ID */
 static uint16_t g_gw_conn_id = 0;             /**< 当前 BLE 连接的 Connection ID */
 static uint8_t  g_gw_connected = 0;           /**< BLE 连接状态: 0=未连接, 1=已连接 */
@@ -104,11 +53,7 @@ static uint8_t g_gw_adv_name_len = 11;        /**< 广播名称当前长度 */
 static uint8_t g_gw_ble_addr[] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0xAA }; /**< BLE MAC 地址 (初始化时根据 mesh 地址生成) */
 static uint8_t g_gw_app_uuid[] = { 0xFF, 0xE0 }; /**< GATT 应用 UUID，与服务 UUID 对应 */
 
-/* =====================================================================
- *  Mesh 层外部函数前向声明
- *  这些函数在 mesh_route.c / mesh_transport.c 中实现，网关模块通过它们
- *  与 SLE Mesh 网络交互。修改 Mesh 层接口时需同步更新此处声明。
- * ===================================================================== */
+/* Mesh 层外部函数前向声明 */
 extern uint16_t mesh_get_my_addr(void);       /**< 获取本节点的 Mesh 地址 (16-bit) */
 extern void mesh_gateway_inject(uint16_t dst_addr, const uint8_t *data, uint16_t len); /**< 向 Mesh 注入数据帧，dst_addr=0xFFFF 为广播 */
 extern uint8_t mesh_transport_get_all_neighbor_addrs(uint16_t *addrs, uint8_t max_count); /**< 获取所有直连邻居地址 */
@@ -116,70 +61,80 @@ extern uint8_t mesh_route_get_all_destinations(uint16_t *addrs, uint8_t *hops, u
 extern errcode_t mesh_broadcast(const uint8_t *data, uint16_t len); /**< 向全网广播数据帧 */
 extern void mesh_transport_set_turbo_mode(bool enable); /**< 设置 Turbo 模式 (快速连接间隔) */
 
-/* =====================================================================
- *  全网拓扑收集模块
- *  网关收到手机的拓扑查询命令 (0x03) 后，向全网广播 TOPO_REQ，
- *  各节点响应 TOPO_RESP 报告其邻居列表。网关汇总后通过 BLE Notify 上报给 APP。
- *  超时时间可根据网络规模调整：节点越多、跳数越深，超时应越长。
- * ===================================================================== */
-#define TOPO_COLLECT_TIMEOUT_MS   8000   /**< 拓扑收集超时时间 (ms)。
-                                             增大到 8000ms，支持 64 节点多跳网络的拓扑响应收集 */
-#define TOPO_MAX_NODES            64     /**< 最大可记录的拓扑节点数。支持 64 节点组网 */
+/* 全网拓扑收集模块 */
+#define TOPO_COLLECT_TIMEOUT_MS   MESH_TOPO_COLLECT_TIMEOUT_MS  /** < 拓扑收集超时时间 (ms)。 */
+#define TOPO_MAX_NODES            MESH_TOPO_MAX_NODES           /**< 最大可记录的拓扑节点数。支持 64 节点组网 */
 #define TOPO_MAGIC                0xFE   /**< 拓扑广播帧的魔术字节，用于区分拓扑命令与普通数据 */
 #define TOPO_REQ_CMD              0x01   /**< 拓扑请求命令码 */
 #define TOPO_RESP_CMD             0x02   /**< 拓扑响应命令码 */
+#define TOPO_REBUILD_PREPARE_REQ  MESH_TOPO_REBUILD_PREPARE_REQ
+#define TOPO_REBUILD_PREPARE_RESP MESH_TOPO_REBUILD_PREPARE_RESP
+#define TOPO_REBUILD_COMMIT_TARGET MESH_TOPO_REBUILD_COMMIT_TARGET
+#define TOPO_REBUILD_COMMIT_PARENT MESH_TOPO_REBUILD_COMMIT_PARENT
+#define TOPO_REBUILD_RESULT       MESH_TOPO_REBUILD_RESULT
 
-/**
- * @brief 拓扑收集状态结构体
- *
- * 记录一次拓扑收集的全部状态：是否活跃、开始时间、已发现节点列表、
- * 响应计数等。每次新查询会重置所有字段。
- */
+/** 拓扑收集状态结构体 */
 static struct {
     uint8_t  active;                         /**< 收集是否活跃: 0=空闲, 1=正在收集 */
     uint32_t start_time;                     /**< 收集开始时间戳 (ms) */
     uint32_t last_resp_tick;                 /**< O11: 最后一次收到 TOPO_RESP 的时间戳 (ms) */
     uint16_t nodes[TOPO_MAX_NODES];          /**< 已发现节点地址列表 */
     uint8_t  hops[TOPO_MAX_NODES];           /**< 各节点到网关的跳数 */
+    uint8_t  server_free[TOPO_MAX_NODES];    /**< 各节点剩余 Server 空位，0xFF 表示未知 */
+    uint8_t  client_free[TOPO_MAX_NODES];    /**< 各节点剩余 Client 空位，0xFF 表示未知 */
     uint8_t  count;                          /**< 已发现节点总数 */
     uint16_t resp_src[TOPO_MAX_NODES];       /**< 已收到响应的节点地址 (去重用) */
     uint8_t  resp_count;                     /**< 已收到的响应数量 */
     uint8_t  retry_done;                     /**< F17: 自动重试标记 (0=未重试, 1=已重试过) */
 } g_topo_collect = {0};
 
-/* =====================================================================
- *  图片传输: 网关本地缓存
- *  APP 通过 BLE 将图片数据分包发送到网关，缓存在本地 buf 中。
- *  收到 END 帧后，由流控引擎将数据重新分包 (大包负载) 注入 Mesh。
- *  缓存大小取决于目标图片最大尺寸，当前 48KB 可支持 296x128 墨水屏图片。
- * ===================================================================== */
-#define IMG_GW_CACHE_SIZE     50000  /**< 图片缓存 ~49KB: 支持 480×800 1bpp(48000B) 及大多数 JPEG(~40KB).
-                                         * 网关缓存无需 JPEG scratch (解码由 image_receiver 的 96KB 缓冲区承担).
-                                         * 相比 96KB 节省 ~45KB 堆空间, 缓解 SLE SDK 内存不足导致的 crash */
+/* 全局重构（网关编排）状态 */
+typedef enum {
+    GW_REBUILD_IDLE = 0,
+    GW_REBUILD_WAIT_TOPO,
+    GW_REBUILD_WAIT_PREPARE,
+    GW_REBUILD_WAIT_RESULT
+} gw_rebuild_state_t;
+
+static struct {
+    uint8_t requested;
+    uint8_t active;
+    uint8_t session_id;
+    gw_rebuild_state_t state;
+    uint16_t root_addr;
+    uint16_t current_target;
+    uint8_t current_target_hop;
+    uint16_t current_candidate_parent;
+    uint8_t current_candidate_hop;
+    uint32_t wait_deadline_ms;
+    uint16_t processed_nodes[TOPO_MAX_NODES];
+    uint8_t processed_count;
+    uint8_t phase_window_sec;
+} g_global_rebuild = {0};
+
+static void gw_global_rebuild_start_from_topology(void);
+static void gw_global_rebuild_tick(void);
+static void gw_global_rebuild_request_next_topology(void);
+
+/* 图片传输: 网关本地缓存 */
+#define IMG_GW_CACHE_SIZE     50000  /** < 图片缓存 ~49KB: 支持 480×800 1bpp(48000B) 及大多数 JPEG(~40KB). */
 #define IMG_GW_PKT_PAYLOAD    237    /**< APP 端每包的原始负载大小 (字节)，与 Qt 端 IMG_PKT_PAYLOAD 保持一致 */
-#define IMG_GW_MAX_RETRY      5      /**< 流控补包最大轮次。超过此次数后放弃传输。
-                                          网络质量差时可适当增大 (7-10) */
+#define IMG_GW_MAX_RETRY      3      /** < 单播流控补包最大轮次。5+ 跳网络中 3 轮 × 8s = 24s 已足够。 */
+#define FC_MCAST_LIGHT_ROUND  2      /** < 组播 WAIT_RESULT 轻量重试轮次上限 (仅重发 END). */
+#define FC_MCAST_MAX_ROUND    4      /** < 组播 WAIT_RESULT 总轮次上限. */
 #define IMG_GW_BITMAP_BYTES   ((IMG_GW_CACHE_SIZE / IMG_FC_PKT_PAYLOAD + 7) / 8)  /**< O4: 缺包位图字节数，每 bit 表示一个 FC 大包是否缺失 */
 
-/**
- * @brief 图片缓存结构体
- *
- * 保存当前正在传输的图片的全部元数据和原始数据。
- * active 字段指示是否有传输在进行，避免并发传输冲突。
- */
+/** 图片缓存结构体 */
 static struct {
     uint8_t  active;              /**< 传输是否活跃: 0=空闲, 1=正在传输 */
     uint16_t dst_addr;            /**< 目标节点 Mesh 地址 */
     uint16_t total_bytes;         /**< 图片数据总字节数 */
     uint16_t pkt_count;           /**< APP 端原始分包数 (每包 200B) */
     uint16_t crc16;               /**< 图片整体 CRC16 校验值，由 APP 在 END 帧中提供 */
-    uint8_t  xfer_mode;           /**< v2.1 传输模式: 0=FAST(流控模式), 1=ACK(代理ACK模式)
-                                       FAST: 数据全部缓存后流控发送
-                                       ACK:  网关本地回 ACK + 缓存 + 流控发送 (v2.2 代理加速) */
+    uint8_t  xfer_mode;           /** < v2.1 传输模式: 0=FAST(流控模式), 1=ACK(代理ACK模式) */
     uint8_t  start_payload[12];   /**< START 帧的原始负载备份 (用于重传场景) */
     uint8_t  start_len;           /**< start_payload 的实际长度 */
-    uint16_t fc_pkt_count;        /**< O4: Mesh FC 大包分包数 (负载为 IMG_FC_PKT_PAYLOAD，
-                                       比 APP 原始包更大，减少包数提高传输效率) */
+    uint16_t fc_pkt_count;        /** < O4: Mesh FC 大包分包数 (负载为 IMG_FC_PKT_PAYLOAD， */
     /* --- v3: 组播支持 --- */
     uint8_t  is_multicast;        /**< 是否为组播传输: 0=单播, 1=组播 */
     uint8_t  target_count;        /**< 组播目标节点数量 (1~MESH_MCAST_MAX_TARGETS) */
@@ -193,103 +148,57 @@ static struct {
     /* F23: 保存 MCAST_START 帧用于重播，确保后加入的节点也能收到 */
     uint8_t  mcast_start_frame[80]; /**< MCAST_START 帧内容缓存 (最大: 2+16*2+10=44B) */
     uint16_t mcast_start_len;        /**< MCAST_START 帧长度 */
+    /* --- 组播失败→单播回退 --- */
+    uint8_t  unicast_fallback;    /**< 组播失败后逐节点单播重试: 0=off, 1=pending */
     uint8_t  buf[IMG_GW_CACHE_SIZE]; /**< 图片原始数据缓存区 */
 } g_img_cache = {0};
 
-/* =====================================================================
- *  流控状态机 (Flow Control State Machine) —— v2 核心模块
- * =====================================================================
- *
- * 架构概述:
- *   APP 通过 BLE 将所有图片数据灌入网关本地缓存 (g_img_cache.buf)，
- *   收到 END 帧后，网关自主进行流控注入 Mesh 网络。
- *   采用 “分段发送 + CHECKPOINT 确认 + AIMD 自适应窗口/延时” 策略，
- *   类似 TCP 拥塞控制，但针对无线 Mesh 少跳、高丢包场景优化。
- *
- * 状态转换图:
- *   FC_IDLE ──(收到 END)──→ FC_START_WAIT ──(延时到期)──→ FC_SENDING
- *   FC_SENDING ──(段发完)──→ FC_WAIT_CHKPT ──(ACK 到达 + 未全部发完)──→ FC_SENDING
- *   FC_WAIT_CHKPT ──(ACK 到达 + 全部发完)──→ FC_SEND_END
- *   FC_WAIT_CHKPT ──(超时 + 重试耗尽)──→ FC_SENDING (重发整段)
- *   FC_SEND_END ──→ FC_WAIT_RESULT
- *   FC_WAIT_RESULT ──(RESULT OK)──→ FC_IDLE (传输完成)
- *   FC_WAIT_RESULT ──(MISSING 位图)──→ FC_RETRANSMIT ──(补发完成)──→ FC_SEND_END
- *   FC_WAIT_RESULT ──(超时)──→ FC_SEND_END (重发 END)
- *
- * 注意: v2.2 后 ACK 代理模式同样使用此流控引擎。
- *       网关代理 ACK 给 APP，目标节点按 FAST 模式接收。
- * ===================================================================== */
+/* 流控状态机 (Flow Control State Machine) —— v2 核心模块 */
 
-/* =====================================================================
- *  流控参数定义 (Flow Control Parameters)
- *
- *  这些参数控制 AIMD 拥塞控制算法的行为。参数按跳数自适应:
- *  - 1 跳 (直连邻居): 使用较快参数，如 window=20, delay=8ms
- *  - 2 跳 (1 个中继): 使用中等保守参数，如 window=15, delay=10ms
- *  - 3+ 跳 (2+ 个中继): 使用最保守参数，如 window=12, delay=15ms
- *
- *  AIMD 算法核心:
- *  - 成功 (0% 丢包): 慢启动阶段窗口翻倍，拥塞避免阶段线性增加 (+ca_inc)
- *  - 轻微丢包 (<15%): 参数保持不变
- *  - 中度拥塞 (15%-40%): 窗口减半 (MD)，进入拥塞避免
- *  - 严重拥塞 (>40%): 窗口重置为最小，延时设为最大，重新慢启动
- *
- *  调优建议:
- *  - 如果传输速度慢: 增大 FC_W_INIT/FC_W_MAX，减小 FC_D_INIT
- *  - 如果丢包严重: 减小 FC_W_INIT，增大 FC_D_INIT，提高 FC_SS_INIT
- *  - 如果 CHKPT 超时频繁: 增大 FC_CHKPT_TIMEOUT_*HOP 和 FC_RTO_MIN_*HOP
- * ===================================================================== */
-#define FC_W_INIT           30      /**< 初始窗口大小 (包数)。实际由 fc_start() 根据跳数动态设置:
-                                         1跳=20, 2跳=15, 3+跳=12, 未知=10 */
+/* 流控参数定义 (Flow Control Parameters) */
+#define FC_W_INIT           30      /** < 初始窗口大小 (包数)。实际由 fc_start() 根据跳数动态设置: */
 #define FC_W_MIN            8       /**< 最小窗口大小 (包数)。拥塞严重时窗口不会低于此值 */
 #define FC_W_MAX            80      /**< 最大窗口大小 (包数)。防止窗口无限增长淡没接收端 */
-#define FC_D_INIT           5       /**< 初始包间延时 (ms)。实际由 fc_start() 动态设置:
-                                         O8: 1跳=5ms, 2跳=7ms, 3+跳=10ms */
+#define FC_D_INIT           5       /** < 初始包间延时 (ms)。实际由 fc_start() 动态设置: */
 #define FC_D_MIN            0       /**< 最小包间延时 (ms)。0=无延时连发, 适合直连场景 */
 #define FC_D_MAX            50      /**< 最大包间延时 (ms)。严重拥塞时延时不超过此值 */
-#define FC_SS_INIT          60      /**< 初始慢启动阈值 (ssthresh)。实际由 fc_start() 动态设置:
-                                         O8: 1跳=50, 2跳=30, 3+跳=30 */
+#define FC_SS_INIT          60      /** < 初始慢启动阈值 (ssthresh)。实际由 fc_start() 动态设置: */
 #define FC_PKTS_PER_TICK    5       /**< O8: 每 tick 批量发送包数。3→5，配合 5ms tick 充分利用 SLE TX 缓冲区 */
-#define FC_CHKPT_TIMEOUT_1HOP  1500  /**< O8: 1跳 CHECKPOINT 初始超时 (ms)。从 2500 降至 1500，
-                                              配合 Turbo 7.5ms 间隔，实测 RTT 应 <500ms */
+#define FC_CHKPT_TIMEOUT_1HOP  1500  /** < O8: 1跳 CHECKPOINT 初始超时 (ms)。从 2500 降至 1500， */
 #define FC_CHKPT_TIMEOUT_2HOP  3000  /**< O8: 2跳 CHECKPOINT 初始超时 (ms)。从 5000 降至 3000 */
-#define FC_CHKPT_TIMEOUT_3HOP  4000  /**< O8: 3+跳 CHECKPOINT 初始超时 (ms)。从 5000 降至 4000 */
+#define FC_CHKPT_TIMEOUT_3HOP  5000  /**< 3-4 跳 CHECKPOINT 初始超时 (ms)。还原至 5000 保证多跳稳定 */
+#define FC_CHKPT_TIMEOUT_5HOP  10000 /** < 5+ 跳 CHECKPOINT 初始超时 (ms)。16 节点网络跳数更深, */
 #define FC_CHKPT_TIMEOUT_DEF   2500  /**< 路由未知时默认 CHECKPOINT 超时 (ms) */
-#define FC_CHKPT_MAX_RETRY  2       /**< CHECKPOINT 最多重发次数。超过后视为严重拥塞，重发整段 */
+#define FC_CHKPT_MAX_RETRY  2       /**< 单播 CHECKPOINT 最多重发次数。超过后视为严重拥塞，重发整段 */
+#define FC_CHKPT_MAX_RETRY_MCAST 4 /** < 组播 CHECKPOINT 最多重发次数。5+ 跳网络 ACK 往返可达 10-15s， */
 #define FC_RTO_MIN          500     /**< 自适应超时全局下限 (ms)。具体按跳数见 fc_rto_min_for_hops() */
 #define FC_RTO_MIN_1HOP     600     /**< O8: 1跳 RTO 下限 (ms)。从 1000 降至 600，配合 7.5ms Turbo */
 #define FC_RTO_MIN_2HOP     1200    /**< O8: 2跳 RTO 下限 (ms)。从 2000 降至 1200 */
-#define FC_RTO_MIN_3HOP     2000    /**< O8: 3+跳 RTO 下限 (ms)。从 3000 降至 2000 */
-#define FC_RTO_MIN_MCAST    3000    /**< MCAST RTO 下限 (ms)。组播无 Turbo (50ms 间隔)，4 节点并行应答需更长时间 */
+#define FC_RTO_MIN_3HOP     2000    /**< 3-4 跳 RTO 下限 (ms)。从 3000 降至 2000 */
+#define FC_RTO_MIN_5HOP     3500    /**< 5+ 跳 RTO 下限 (ms)。4+ 中继节点 RTT 长，需更大下限 */
+#define FC_RTO_MIN_MCAST    5000    /** < MCAST RTO 下限 (ms)。16 节点组播, 15 个 ACK 回程 */
 #define FC_RTO_MAX          10000   /**< 自适应超时上限 (ms)。防止指数退避后 RTO 无限增长 */
 #define FC_SRTT_ALPHA_SHIFT  3      /**< SRTT 平滑因子 α = 1/8 (RFC 6298)。右移 3 位实现定点除法 */
 #define FC_RTTVAR_BETA_SHIFT 2      /**< RTTVAR 平滑因子 β = 1/4 (RFC 6298)。右移 2 位实现定点除法 */
-#define FC_RESULT_TIMEOUT_MS 10000  /**< END 发送后等待 RESULT/MISSING 最大超时 (ms) */
+#define FC_RESULT_TIMEOUT_MS 12000  /** < END 发送后等待 RESULT/MISSING 最大超时 (ms)。 */
 #define FC_RETX_DELAY_MS    8       /**< O8: 补包固定包间延时 (ms)。15→8，配合 Turbo 7.5ms 加快重传 */
+#define FC_SEND_FAIL_PAUSE  5       /** < 连续发送失败暂停阈值。mesh_broadcast 连续 5 次返回错误 */
+#define FC_SEND_FAIL_PAUSE_MS 2000  /**< 发送失败暂停等待时长 (ms) */
 #define FC_LOSS_NONE        0       /**< 丢包率阈值: 0% (无丢包，加速) */
 #define FC_LOSS_LIGHT       15      /**< 丢包率阈值: <15% (轻微丢包，保持不变) */
 #define FC_LOSS_MEDIUM      40      /**< 丢包率阈值: <40% (中度拥塞，乘性减半窗口) */
 
-/**
- * @brief  F8: 根据跳数获取 RTO (Retransmission Timeout) 下限
- * @param  hops  目标节点距离网关的跳数
- * @return 对应跳数的 RTO 下限值 (ms)
- * @note   跳数越大，RTT 越长，RTO 下限也应越大，避免假超时导致不必要的重发
- */
+/** F8: 根据跳数获取 RTO (Retransmission Timeout) 下限 */
 static inline uint16_t fc_rto_min_for_hops(uint8_t hops)
 {
     if (hops <= 1) return FC_RTO_MIN_1HOP;
     if (hops == 2) return FC_RTO_MIN_2HOP;
-    return FC_RTO_MIN_3HOP;
+    if (hops <= 4) return FC_RTO_MIN_3HOP;
+    return FC_RTO_MIN_5HOP;  /* 5+ 跳: 更大的 RTO 下限防止假超时 */
 }
 
 
-/**
- * @brief 流控状态机状态枚举
- *
- * 定义流控引擎的所有可能状态。状态转换由 ble_gateway_img_tick() 驱动。
- * 参见上方状态转换图了解完整流程。
- */
+/** 流控状态机状态枚举 */
 typedef enum {
     FC_IDLE = 0,        /**< 空闲状态，无传输在进行 */
     FC_START_WAIT,      /**< 等待 START 帧在 Mesh 网络中传播 (延时 start_delay ms) */
@@ -300,18 +209,7 @@ typedef enum {
     FC_RETRANSMIT,      /**< 根据 MISSING 位图补发缺失的数据包 */
 } fc_state_t;
 
-/**
- * @brief 流控引擎状态结构体
- *
- * 保存流控状态机的全部运行时状态，包括：
- * - AIMD 自适应参数 (window, delay, ssthresh, phase)
- * - 段管理 (seg_id, seg_start, next_seq)
- * - RTT 测量与自适应超时 (srtt, rttvar, chkpt_timeout)
- * - 滑动窗口流水线 (pipeline_seq)
- * - 补包位图与进度跟踪
- *
- * 全局单例 g_fc，同一时间只支持一个传输任务。
- */
+/** 流控引擎状态结构体 */
 static struct {
     fc_state_t state;           /**< 当前流控状态 */
 
@@ -334,8 +232,7 @@ static struct {
     uint32_t chkpt_send_tick;   /**< CHECKPOINT 发送时刻 (ms)，用于 RTT 测量 */
 
     /* --- RTT 自适应超时 (单位 ms, 定点运算) --- */
-    int32_t  srtt;              /**< 平滑 RTT (Smoothed RTT)。初始 -1 表示尚未测量，
-                                     收到首个 CHKPT_ACK 后直接赋值，之后 EWMA 更新 */
+    int32_t  srtt;              /** < 平滑 RTT (Smoothed RTT)。初始 -1 表示尚未测量， */
     int32_t  rttvar;            /**< RTT 方差 (RTT Variance)，用于计算 RTO = SRTT + 4*RTTVAR */
     uint8_t  rtt_valid;         /**< 是否已有有效 RTT 样本: 0=未测量, 1=已有样本 */
 
@@ -345,22 +242,17 @@ static struct {
     uint8_t  chkpt_retry;       /**< 当前 CHECKPOINT 的重发次数 (最多 FC_CHKPT_MAX_RETRY) */
 
     /* --- O6: 动态 START 延时 --- */
-    uint16_t start_delay;       /**< FC_START_WAIT 状态的等待时长 (ms)。根据跳数自适应:
-                                     1跳=300ms, 2跳=500ms, 3+跳=800ms。
-                                     多跳需更长时间让 Turbo 连接间隔变更传播到所有中继 */
+    uint16_t start_delay;       /** < FC_START_WAIT 状态的等待时长 (ms)。根据跳数自适应: */
 
     /* --- O1: 滑动窗口流水线 --- */
-    uint16_t pipeline_seq;      /**< WAIT_CHKPT 期间预发到的最远 seq。
-                                     在等待 ACK 期间预发下一段数据，消除空等时间 */
+    uint16_t pipeline_seq;      /** < WAIT_CHKPT 期间预发到的最远 seq。 */
 
     /* --- 传输元信息 --- */
     uint8_t  transfer_hops;     /**< 传输开始时的跳数 (用于 O7 缓存保存，不受中途路由变化影响) */
-    uint8_t  noprogress_count;  /**< 连续无进展 ACK 计数 (Fix B)。ACK 报告的 rx_count 连续未增加时累加，
-                                     达到 3 次后视为真实丢包。未达到时用 2s 短超时快速重询 */
+    uint8_t  noprogress_count;  /** < 连续无进展 ACK 计数 (Fix B)。ACK 报告的 rx_count 连续未增加时累加， */
 
     /* --- 补包位图 --- */
-    uint8_t  miss_bitmap[IMG_GW_BITMAP_BYTES]; /**< 缺包位图 (从目标节点 0x87 MISSING 复制)，
-                                                    bit=1 表示对应 seq 的包缺失 */
+    uint8_t  miss_bitmap[IMG_GW_BITMAP_BYTES]; /** < 缺包位图 (从目标节点 0x87 MISSING 复制)， */
     uint16_t miss_count;        /**< 缺失的总包数 */
     uint16_t miss_scan_pos;     /**< 位图扫描位置 (当前扫描到的 seq) */
     uint16_t retx_sent;         /**< 本轮补包已发送的包数 */
@@ -377,17 +269,18 @@ static struct {
     uint8_t  mcast_quorum;           /**< 方案E：当前段需要的最小 ACK 数 (动态自适应阈值) */
     uint8_t  mcast_slow_detected;    /**< 方案E：是否检测到慢节点 (0=全部及时, 1=有超时/掉队) */
     uint16_t mcast_ack_sources[MESH_MCAST_MAX_TARGETS]; /**< 组播 CHKPT_ACK 去重：已响应当前 CHKPT 的节点地址列表 */
+
+    /* --- 发送失败感知 --- */
+    uint8_t  send_fail_streak;  /** < 连续发送失败计数。当 mesh_broadcast 返回错误或无邻居时累加， */
+    uint8_t  mcast_full_resend_count; /** < 组播全量重发计数。每次 full resend from seg=0 时递增， */
 } g_fc = {0};
 
-/* =====================================================================
- *  工具函数
- * ===================================================================== */
+/* 前向声明 */
+static void fc_start(void);
 
-/**
- * @brief  将 16-bit UUID 转换为 SDK 所需的 bt_uuid_t 结构
- * @param  uuid16  16 位 UUID 值 (e.g. 0xFFE0)
- * @param  out     输出的 bt_uuid_t 结构指针
- */
+/* 工具函数 */
+
+/** 将 16-bit UUID 转换为 SDK 所需的 bt_uuid_t 结构 */
 static void uuid16_to_bt_uuid(uint16_t uuid16, bt_uuid_t *out)
 {
     out->uuid_len = UART16_LEN;
@@ -395,11 +288,7 @@ static void uuid16_to_bt_uuid(uint16_t uuid16, bt_uuid_t *out)
     out->uuid[1] = (uint8_t)(uuid16);
 }
 
-/**
- * @brief  判断指定地址是否为当前组播目标之一
- * @param  addr  待检查的 Mesh 地址
- * @return true=该地址在组播目标列表中, false=不在
- */
+/** 判断指定地址是否为当前组播目标之一 */
 static bool is_mcast_target(uint16_t addr)
 {
     if (!g_img_cache.is_multicast) return false;
@@ -409,10 +298,7 @@ static bool is_mcast_target(uint16_t addr)
     return false;
 }
 
-/**
- * @brief  重置 MCAST CHKPT_ACK 累计状态 (每次发新 CHKPT 前调用)
- * @note   计算期望收到的 ACK 数 = 活跃且未完成的非网关目标
- */
+/** 重置 MCAST CHKPT_ACK 累计状态 (每次发新 CHKPT 前调用) */
 static void mcast_reset_ack_tracking(void)
 {
     g_fc.mcast_ack_count = 0;
@@ -429,31 +315,20 @@ static void mcast_reset_ack_tracking(void)
     }
     g_fc.mcast_expected_acks = expected;
 
-    /* 方案E: 自适应 quorum 计算
-     * - 前 2 段 (seg_id 0,1): 严格模式，等待全部节点，确保同步启动
-     * - 后续段：
-     *   - 未检测到慢节点: 仍等待全部
-     *   - 检测到慢节点: 降级为 75% 多数派 (至少 1 个)
-     *     落后节点的缺包在最终 MISSING 阶段统一补齐 */
+    /* 方案E-v3: 自适应 quorum (稳定性与速度兼顾) */
     if (expected == 0) {
         g_fc.mcast_quorum = 0;
-    } else if (g_fc.seg_id < 2 || !g_fc.mcast_slow_detected) {
-        /* 严格模式: 等待所有活跃目标 */
+    } else if (!g_fc.mcast_slow_detected) {
+        /* 正常模式: 等待所有活跃目标 */
         g_fc.mcast_quorum = expected;
     } else {
-        /* 降级模式: 75% 多数派 (向上取整，至少 1) */
-        uint8_t q = (expected * 3 + 3) / 4;  /* ceil(expected * 0.75) */
-        if (q < 1) q = 1;
-        if (q > expected) q = expected;
+        /* 降级模式: 最多跳过 1 个最慢节点 (quorum = expected - 1) */
+        uint8_t q = (expected >= 2) ? (expected - 1) : 1;
         g_fc.mcast_quorum = q;
     }
 }
 
-/**
- * @brief  向手机 APP 发送组播进度通知
- * @note   BLE 帧格式: AA 8A COMPLETED(1) TOTAL_TARGETS(1) LATEST_ADDR(2) LATEST_STATUS(1)
- *         APP 据此显示 "X/Y 节点已完成"
- */
+/** 向手机 APP 发送组播进度通知 */
 static void mcast_notify_progress(uint16_t latest_addr, uint8_t latest_status)
 {
     if (!g_gw_connected || g_gw_notify_handle == 0) return;
@@ -478,18 +353,96 @@ static void mcast_notify_progress(uint16_t latest_addr, uint8_t latest_status)
                 latest_addr, latest_status);
 }
 
-/* =====================================================================
- *  BLE 广播模块
- *  构建广播数据、设置广播参数并启动广播。
- *  手机通过扫描广播名称 (sle_gw_XXXX) 发现网关并发起 BLE 连接。
- * ===================================================================== */
-/**
- * @brief  构建 BLE 广播数据包
- * @param  buf      输出缓冲区
- * @param  max_len  缓冲区最大长度
- * @return 广播数据实际长度 (字节)，失败返回 0
- * @note   包含标准 Flags (0x06) 和完整本地名称 (0x09)
- */
+/* 组播失败→单播回退 (Unicast Fallback) */
+
+/** 更新当前单播回退目标的完成状态 */
+static void mcast_fallback_on_fc_done(uint8_t fc_status)
+{
+    for (uint8_t i = 0; i < g_img_cache.target_count; i++) {
+        if (g_img_cache.target_addrs[i] == g_img_cache.dst_addr &&
+            g_img_cache.target_done[i] == 0) {
+            g_img_cache.target_done[i] = (fc_status == 0x00) ? 1 : 3; /* 3=单播回退失败 */
+            mcast_notify_progress(g_img_cache.dst_addr, fc_status);
+            osal_printk("%s FALLBACK: 0x%04X result=%d\r\n",
+                        BLE_GW_LOG, g_img_cache.dst_addr, fc_status);
+            break;
+        }
+    }
+}
+
+/** 尝试启动下一个失败节点的单播 FC */
+static bool mcast_start_unicast_fallback(void)
+{
+    uint16_t my_addr = mesh_get_my_addr();
+    uint8_t fail_remaining = 0;
+    for (uint8_t i = 0; i < g_img_cache.target_count; i++) {
+        if (g_img_cache.target_addrs[i] == my_addr) continue;
+        if (g_img_cache.target_done[i] == 1) continue;  /* 已 OK */
+        if (g_img_cache.target_done[i] == 3) continue;  /* 单播回退已失败, 不再重试 */
+
+        /* O16: 无路由节点直接标记失败, 避免浪费整个超时周期 */
+        uint8_t hop = mesh_route_get_hop_count(g_img_cache.target_addrs[i]);
+        if (hop == 0xFF) {
+            g_img_cache.target_done[i] = 3;
+            mcast_notify_progress(g_img_cache.target_addrs[i], 0x02);
+            osal_printk("%s FALLBACK: skip 0x%04X (no route)\r\n",
+                        BLE_GW_LOG, g_img_cache.target_addrs[i]);
+            continue;
+        }
+
+        fail_remaining++;
+        uint16_t target = g_img_cache.target_addrs[i];
+        osal_printk("%s FALLBACK: unicast retry #%d for 0x%04X (prev=%d)\r\n",
+                    BLE_GW_LOG, fail_remaining, target, g_img_cache.target_done[i]);
+
+        /* 标记为重试中 */
+        g_img_cache.target_done[i] = 0;
+
+        /* 切换为单播模式 */
+        g_img_cache.is_multicast = 0;
+        g_img_cache.dst_addr = target;
+        g_img_cache.active = 1;
+
+        /* 构造单播 START payload (fc_start → START_WAIT 会用 F29a 发送) */
+        g_img_cache.start_payload[0] = (g_img_cache.total_bytes >> 8) & 0xFF;
+        g_img_cache.start_payload[1] = g_img_cache.total_bytes & 0xFF;
+        g_img_cache.start_payload[2] = (g_img_cache.fc_pkt_count >> 8) & 0xFF;
+        g_img_cache.start_payload[3] = g_img_cache.fc_pkt_count & 0xFF;
+        g_img_cache.start_payload[4] = (g_img_cache.img_width >> 8) & 0xFF;
+        g_img_cache.start_payload[5] = g_img_cache.img_width & 0xFF;
+        g_img_cache.start_payload[6] = (g_img_cache.img_height >> 8) & 0xFF;
+        g_img_cache.start_payload[7] = g_img_cache.img_height & 0xFF;
+        g_img_cache.start_payload[8] = g_img_cache.img_mode;
+        g_img_cache.start_payload[9] = 0x00;  /* FAST */
+        g_img_cache.start_len = 10;
+        g_img_cache.xfer_mode = 0;
+
+        fc_start();
+        return true;
+    }
+    return false;
+}
+
+/** 组播结束后检查是否需要启动单播回退 */
+static bool mcast_check_and_start_fallback(void)
+{
+    uint16_t my_addr = mesh_get_my_addr();
+    uint8_t fail_count = 0;
+    for (uint8_t i = 0; i < g_img_cache.target_count; i++) {
+        if (g_img_cache.target_addrs[i] == my_addr) continue;
+        if (g_img_cache.target_done[i] != 1) fail_count++;
+    }
+    if (fail_count == 0) return false;
+
+    osal_printk("%s MCAST→UNICAST fallback: %d targets need retry\r\n",
+                BLE_GW_LOG, fail_count);
+    g_img_cache.unicast_fallback = 1;
+    g_img_cache.active = 1;  /* keep active for tick loop */
+    return true;
+}
+
+/* BLE 广播模块 */
+/** 构建 BLE 广播数据包 */
 static uint16_t gw_build_adv_data(uint8_t *buf, uint8_t max_len)
 {
     uint8_t idx = 0;
@@ -505,10 +458,7 @@ static uint16_t gw_build_adv_data(uint8_t *buf, uint8_t max_len)
     return idx;
 }
 
-/**
- * @brief 设置 BLE 广播数据和扫描响应数据
- * @note  广播数据和扫描响应使用相同内容，包含设备名称
- */
+/** 设置 BLE 广播数据和扫描响应数据 */
 static void gw_set_adv_data(void)
 {
     uint8_t adv_data[EXT_ADV_DATA_LEN] = { 0 };
@@ -523,11 +473,7 @@ static void gw_set_adv_data(void)
     gap_ble_set_adv_data(BLE_GW_ADV_HANDLE, &cfg);
 }
 
-/**
- * @brief 配置广播参数并启动 BLE 广播
- * @note  广播类型为可连接无定向广播 (ADV_IND)，duration=0 表示持续广播直到被连接。
- *        channel_map=0x07 表示在所有 3 个广播信道 (37/38/39) 上广播。
- */
+/** 配置广播参数并启动 BLE 广播 */
 static void gw_start_adv(void)
 {
     gap_ble_adv_params_t params = { 0 };
@@ -544,21 +490,9 @@ static void gw_start_adv(void)
     osal_printk("%s BLE advertising started: %s\r\n", BLE_GW_LOG, g_gw_adv_name);
 }
 
-/* =====================================================================
- *  GATT 服务回调函数
- *  处理 GATT 服务添加、特征添加、服务启动等事件。
- *  服务结构: 1 个服务 (0xFFE0) + 2 个特征 (TX: 0xFFE1 Notify, RX: 0xFFE2 Write)
- *  + 1 个 CCCD 描述符 (0x2902，订阅/取消 Notify)
- * ===================================================================== */
+/* GATT 服务回调函数 */
 
-/**
- * @brief  GATT 服务添加完成回调
- * @param  server_id  GATT Server ID
- * @param  uuid       服务 UUID
- * @param  handle     服务句柄
- * @param  status     操作结果状态码
- * @note   在服务添加成功后，继续添加 TX/RX 特征和 CCCD 描述符，然后启动服务
- */
+/** GATT 服务添加完成回调 */
 static void gw_service_add_cbk(uint8_t server_id, bt_uuid_t *uuid,
                                 uint16_t handle, errcode_t status)
 {
@@ -602,15 +536,7 @@ static void gw_service_add_cbk(uint8_t server_id, bt_uuid_t *uuid,
     gatts_start_service(server_id, handle);
 }
 
-/**
- * @brief  GATT 特征添加完成回调
- * @param  server_id       GATT Server ID
- * @param  uuid            特征 UUID
- * @param  service_handle  所属服务句柄
- * @param  result          添加结果 (包含 value_handle)
- * @param  status          操作结果状态码
- * @note   如果是 TX 特征 (0xFFE1)，保存其 value_handle 用于后续 Notify 发送
- */
+/** GATT 特征添加完成回调 */
 static void gw_char_add_cbk(uint8_t server_id, bt_uuid_t *uuid,
                               uint16_t service_handle,
                               gatts_add_character_result_t *result,
@@ -628,9 +554,7 @@ static void gw_char_add_cbk(uint8_t server_id, bt_uuid_t *uuid,
     (void)status;
 }
 
-/**
- * @brief GATT 描述符添加完成回调 (当前无额外处理)
- */
+/** GATT 描述符添加完成回调 (当前无额外处理) */
 static void gw_desc_add_cbk(uint8_t server_id, bt_uuid_t *uuid,
                               uint16_t service_handle, uint16_t handle,
                               errcode_t status)
@@ -638,13 +562,7 @@ static void gw_desc_add_cbk(uint8_t server_id, bt_uuid_t *uuid,
     (void)server_id; (void)uuid; (void)service_handle; (void)handle; (void)status;
 }
 
-/**
- * @brief  GATT 服务启动完成回调
- * @param  server_id  GATT Server ID
- * @param  handle     服务句柄
- * @param  status     操作结果状态码
- * @note   所有服务 (BLE_GW_SERVICE_NUM 个) 都启动完成后，设置广播数据并启动广播
- */
+/** GATT 服务启动完成回调 */
 static void gw_service_start_cbk(uint8_t server_id, uint16_t handle, errcode_t status)
 {
     g_gw_service_start_count++;
@@ -657,41 +575,36 @@ static void gw_service_start_cbk(uint8_t server_id, uint16_t handle, errcode_t s
     }
 }
 
-/* =====================================================================
- *  全网拓扑查询模块
- *  提供拓扑收集、响应处理、结果上报、超时检测等功能。
- *  工作流程: 网关广播 TOPO_REQ → 各节点回复 TOPO_RESP → 网关汇总后 BLE Notify 给 APP
- * ===================================================================== */
+/* 全网拓扑查询模块 */
 
-/**
- * @brief  向拓扑收集列表中添加节点 (去重 + 取最小跳数)
- * @param  addr  节点 Mesh 地址
- * @param  hop   该节点到网关的跳数
- */
-static void topo_collect_add(uint16_t addr, uint8_t hop)
+/** 向拓扑收集列表中添加节点 (去重 + 取最小跳数 + 记录剩余空位) */
+static bool topo_collect_add(uint16_t addr, uint8_t hop, uint8_t server_free, uint8_t client_free)
 {
-    if (addr == 0 || addr == 0xFFFF) return;
+    if (addr == 0 || addr == 0xFFFF) return false;
     for (uint8_t i = 0; i < g_topo_collect.count; i++) {
         if (g_topo_collect.nodes[i] == addr) {
             if (hop < g_topo_collect.hops[i]) g_topo_collect.hops[i] = hop;
-            return;
+            if (server_free != 0xFF) g_topo_collect.server_free[i] = server_free;
+            if (client_free != 0xFF) g_topo_collect.client_free[i] = client_free;
+            return false;
         }
     }
     if (g_topo_collect.count < TOPO_MAX_NODES) {
         g_topo_collect.nodes[g_topo_collect.count] = addr;
         g_topo_collect.hops[g_topo_collect.count] = hop;
+        g_topo_collect.server_free[g_topo_collect.count] = server_free;
+        g_topo_collect.client_free[g_topo_collect.count] = client_free;
         g_topo_collect.count++;
+        return true;
     }
+    return false;
 }
 
-/**
- * @brief 将拓扑收集结果通过 BLE Notify 发送给手机 APP
- * @note  帧格式: AA 83 SELF_ADDR(2) NODE_COUNT(1) [ADDR(2) HOP(1)]...
- */
+/** 将拓扑收集结果通过 BLE Notify 发送给手机 APP */
 static void topo_collect_send_result(void)
 {
     uint16_t self_addr = mesh_get_my_addr();
-    uint8_t frame[256];  /* 64 nodes × 3B + 5B header = 197B, 留余量 */
+    uint8_t frame[256];  /* 64 nodes × 3B + 5B header = 197B, 兼容旧 APP 解析 */
     frame[0] = 0xAA;
     frame[1] = 0x83;
     frame[2] = (self_addr >> 8) & 0xFF;
@@ -716,66 +629,391 @@ static void topo_collect_send_result(void)
     osal_printk("%s topology: self=0x%04X, nodes=%d\r\n", BLE_GW_LOG, self_addr, total_nodes);
 }
 
-/**
- * @brief 处理手机 APP 的拓扑查询请求 (cmd=0x03)
- * @note  收集本地邻居 + 路由表信息，广播 TOPO_REQ，等待响应后汇总上报
- */
+/** 发送拓扑扩展信息（0x8D），包含 root hop 与剩余空位，供新协议使用 */
+static void topo_collect_send_detail(void)
+{
+    uint16_t self_addr = mesh_get_my_addr();
+    uint8_t frame[384];  /* 扩展帧 5B/节点，保留足够空间 */
+    frame[0] = 0xAA;
+    frame[1] = 0x8D;
+    frame[2] = (self_addr >> 8) & 0xFF;
+    frame[3] = self_addr & 0xFF;
+    uint16_t pos = 5;
+    uint8_t total_nodes = 0;
+    for (uint8_t i = 0; i < g_topo_collect.count && pos + 5 <= (uint16_t)sizeof(frame); i++) {
+        if (g_topo_collect.nodes[i] == self_addr) continue;
+        osal_printk("%s topo detail: self=0x%04X node=0x%04X hop=%u free_srv=%u free_cli=%u\r\n",
+                    BLE_GW_LOG,
+                    self_addr,
+                    g_topo_collect.nodes[i],
+                    g_topo_collect.hops[i],
+                    g_topo_collect.server_free[i],
+                    g_topo_collect.client_free[i]);
+        frame[pos++] = (g_topo_collect.nodes[i] >> 8) & 0xFF;
+        frame[pos++] = g_topo_collect.nodes[i] & 0xFF;
+        frame[pos++] = g_topo_collect.hops[i];
+        frame[pos++] = g_topo_collect.server_free[i];
+        frame[pos++] = g_topo_collect.client_free[i];
+        total_nodes++;
+    }
+    frame[4] = total_nodes;
+    if (g_gw_connected && g_gw_notify_handle != 0) {
+        gatts_ntf_ind_t param = { 0 };
+        param.attr_handle = g_gw_notify_handle;
+        param.value_len = pos;
+        param.value = frame;
+        gatts_notify_indicate(g_gw_server_id, g_gw_conn_id, &param);
+    }
+}
+
+/** 通知 APP 拓扑收集已结束 (不再有更多节点上报) */
+static void topo_collect_send_complete(void)
+{
+    if (!g_gw_connected || g_gw_notify_handle == 0) return;
+    /* 统计实际上报的节点数 (排除网关自身) */
+    uint16_t self_addr = mesh_get_my_addr();
+    uint8_t total = 0;
+    for (uint8_t i = 0; i < g_topo_collect.count; i++) {
+        if (g_topo_collect.nodes[i] != self_addr) total++;
+    }
+    uint8_t frame[3] = { 0xAA, 0x84, total };
+    gatts_ntf_ind_t param = { 0 };
+    param.attr_handle = g_gw_notify_handle;
+    param.value_len = sizeof(frame);
+    param.value = frame;
+    gatts_notify_indicate(g_gw_server_id, g_gw_conn_id, &param);
+    osal_printk("%s topo COMPLETE sent: %d nodes\r\n", BLE_GW_LOG, total);
+}
+
+/** 处理手机 APP 的拓扑查询请求 (cmd=0x03) */
 static void gw_handle_topology_query(void)
 {
-    if (g_topo_collect.active) return;
+    /* 若上次收集仍在进行, 强制完成并将当前结果发给 APP, 然后重新开始 */
+    if (g_topo_collect.active) {
+        osal_printk("%s topo: cancel prev (resp=%d, nodes=%d), restart\r\n",
+                    BLE_GW_LOG, g_topo_collect.resp_count, g_topo_collect.count);
+        g_topo_collect.active = 0;
+    }
     g_topo_collect.count = 0;
     uint16_t nbr_addrs[16];
     uint8_t nbr_count = mesh_transport_get_all_neighbor_addrs(nbr_addrs, 16);
-    for (uint8_t i = 0; i < nbr_count; i++) topo_collect_add(nbr_addrs[i], 1);
+    for (uint8_t i = 0; i < nbr_count; i++) topo_collect_add(nbr_addrs[i], 1, 0xFF, 0xFF);
     uint16_t rt_addrs[128];
     uint8_t  rt_hops[128];
     uint8_t  rt_count = mesh_route_get_all_destinations(rt_addrs, rt_hops, 128);
-    for (uint8_t i = 0; i < rt_count; i++) topo_collect_add(rt_addrs[i], rt_hops[i]);
+    for (uint8_t i = 0; i < rt_count; i++) topo_collect_add(rt_addrs[i], rt_hops[i], 0xFF, 0xFF);
 
-    /* F17: TOPO_REQ 中携带网关地址，允许远端节点单播回复。
-     * 格式: [0xFE, 0x01, GW_ADDR_HI, GW_ADDR_LO]
-     * 旧格式: [0xFE, 0x01] (2字节)  新格式: [0xFE, 0x01, HI, LO] (4字节) */
+    /* F17: TOPO_REQ 中携带网关地址，允许远端节点单播回复。 */
     uint16_t self_addr = mesh_get_my_addr();
+    /* 网关本地也应立即设置根，避免本节点树收敛长期处于 no-root。 */
+    mesh_set_tree_root_addr(self_addr);
     uint8_t topo_req[4] = { TOPO_MAGIC, TOPO_REQ_CMD,
                             (uint8_t)(self_addr >> 8), (uint8_t)(self_addr & 0xFF) };
+    /* 冗余三发: 16 节点多跳网络中, 网关可能只有 1 个直连邻居, */
+    mesh_broadcast(topo_req, sizeof(topo_req));
+    osal_msleep(50);
+    mesh_broadcast(topo_req, sizeof(topo_req));
+    osal_msleep(50);
     mesh_broadcast(topo_req, sizeof(topo_req));
     g_topo_collect.active = 1;
     g_topo_collect.start_time = osal_get_tick_ms();
     g_topo_collect.last_resp_tick = 0;  /* O11: 尚无响应 */
     g_topo_collect.resp_count = 0;
     g_topo_collect.retry_done = 0;
-    osal_printk("%s topo REQ broadcast, pre-discovered %d nodes, nbrs=%d, conns=%d\r\n",
+
+    /* 实时推送: 预采集阶段（邻居表+路由表）已有节点, 立即发给 APP, */
+    if (g_topo_collect.count > 0) {
+        topo_collect_send_result();
+        topo_collect_send_detail();
+    }
+
+    osal_printk("%s topo REQ broadcast x3, pre-discovered %d nodes, nbrs=%d, conns=%d\r\n",
                 BLE_GW_LOG, g_topo_collect.count, nbr_count,
                 mesh_transport_get_neighbor_count());
 }
 
-/**
- * @brief  处理其他节点的拓扑响应 (TOPO_RESP)
- * @param  data  响应帧数据: [TOPO_MAGIC, TOPO_RESP_CMD, ADDR_HI, ADDR_LO, NBR_CNT, NBR_ADDR(2)...]
- * @param  len   数据长度
- * @note   不提前结束收集, 始终等待 TOPO_COLLECT_TIMEOUT_MS 超时.
- *         因为 TOPO_REQ 洪泛全网, 所有节点(不仅直连邻居)都会响应,
- *         提前结束会丢失多跳节点的响应.
- */
+static void gw_global_rebuild_start_from_topology(void)
+{
+    if (!g_global_rebuild.active && !g_global_rebuild.requested) {
+        return;
+    }
+
+    if (ble_gateway_fc_is_active() || image_receiver_is_active()) {
+        osal_printk("%s global rebuild deferred: fc=%d img=%d\r\n",
+                    BLE_GW_LOG, ble_gateway_fc_is_active() ? 1 : 0,
+                    image_receiver_is_active() ? 1 : 0);
+        return;
+    }
+
+    uint16_t self_addr = mesh_get_my_addr();
+    if (!g_global_rebuild.active) {
+        g_global_rebuild.active = 1;
+        g_global_rebuild.requested = 0;
+        g_global_rebuild.state = GW_REBUILD_WAIT_TOPO;
+        g_global_rebuild.root_addr = self_addr;
+        g_global_rebuild.current_target = MESH_ADDR_UNASSIGNED;
+        g_global_rebuild.current_target_hop = 0xFF;
+        g_global_rebuild.current_candidate_parent = MESH_ADDR_UNASSIGNED;
+        g_global_rebuild.current_candidate_hop = 0xFF;
+        g_global_rebuild.wait_deadline_ms = 0;
+        g_global_rebuild.processed_count = 0;
+        if (g_global_rebuild.session_id == 0xFF) {
+            g_global_rebuild.session_id = 1;
+        } else {
+            g_global_rebuild.session_id++;
+            if (g_global_rebuild.session_id == 0) {
+                g_global_rebuild.session_id = 1;
+            }
+        }
+        if (g_global_rebuild.phase_window_sec == 0) {
+            g_global_rebuild.phase_window_sec = MESH_REBUILD_CONNECT_WINDOW_SEC;
+        }
+        osal_printk("%s global rebuild start: session=%u root=0x%04X\r\n",
+                    BLE_GW_LOG, g_global_rebuild.session_id, g_global_rebuild.root_addr);
+    }
+
+    bool already_processed = false;
+    uint16_t next_target = MESH_ADDR_UNASSIGNED;
+    uint8_t next_hop = 0xFF;
+    for (uint8_t i = 0; i < g_topo_collect.count; i++) {
+        uint16_t node = g_topo_collect.nodes[i];
+        uint8_t hop = g_topo_collect.hops[i];
+        if (node == self_addr || hop == 0xFF || hop <= 1) {
+            continue;
+        }
+        already_processed = false;
+        for (uint8_t j = 0; j < g_global_rebuild.processed_count; j++) {
+            if (g_global_rebuild.processed_nodes[j] == node) {
+                already_processed = true;
+                break;
+            }
+        }
+        if (already_processed) {
+            continue;
+        }
+        if (next_target == MESH_ADDR_UNASSIGNED || hop > next_hop ||
+            (hop == next_hop && node < next_target)) {
+            next_target = node;
+            next_hop = hop;
+        }
+    }
+
+    if (next_target == MESH_ADDR_UNASSIGNED) {
+        g_global_rebuild.active = 0;
+        g_global_rebuild.state = GW_REBUILD_IDLE;
+        osal_printk("%s global rebuild complete: session=%u\r\n",
+                    BLE_GW_LOG, g_global_rebuild.session_id);
+        return;
+    }
+
+    uint8_t prepare[7] = {
+        TOPO_MAGIC,
+        TOPO_REBUILD_PREPARE_REQ,
+        g_global_rebuild.session_id,
+        (uint8_t)(self_addr >> 8),
+        (uint8_t)(self_addr & 0xFF),
+        (uint8_t)(next_target >> 8),
+        (uint8_t)(next_target & 0xFF)
+    };
+    (void)mesh_send(next_target, prepare, sizeof(prepare));
+
+    g_global_rebuild.current_target = next_target;
+    g_global_rebuild.current_target_hop = next_hop;
+    g_global_rebuild.current_candidate_parent = MESH_ADDR_UNASSIGNED;
+    g_global_rebuild.current_candidate_hop = 0xFF;
+    g_global_rebuild.state = GW_REBUILD_WAIT_PREPARE;
+    g_global_rebuild.wait_deadline_ms = osal_get_tick_ms() + MESH_REBUILD_PREPARE_TIMEOUT_MS;
+
+    osal_printk("%s global rebuild PREPARE -> target=0x%04X hop=%u session=%u\r\n",
+                BLE_GW_LOG, next_target, next_hop, g_global_rebuild.session_id);
+}
+
+static void gw_global_rebuild_tick(void)
+{
+    if (!g_global_rebuild.active) {
+        return;
+    }
+    uint32_t now = osal_get_tick_ms();
+
+    if ((g_global_rebuild.state == GW_REBUILD_WAIT_PREPARE ||
+         g_global_rebuild.state == GW_REBUILD_WAIT_RESULT) &&
+        g_global_rebuild.wait_deadline_ms > 0 && now >= g_global_rebuild.wait_deadline_ms) {
+        osal_printk("%s global rebuild timeout: state=%u target=0x%04X session=%u\r\n",
+                    BLE_GW_LOG,
+                    (uint8_t)g_global_rebuild.state,
+                    g_global_rebuild.current_target,
+                    g_global_rebuild.session_id);
+
+        if (g_global_rebuild.processed_count < TOPO_MAX_NODES &&
+            g_global_rebuild.current_target != MESH_ADDR_UNASSIGNED) {
+            g_global_rebuild.processed_nodes[g_global_rebuild.processed_count++] =
+                g_global_rebuild.current_target;
+        }
+
+        g_global_rebuild.state = GW_REBUILD_WAIT_TOPO;
+        gw_global_rebuild_request_next_topology();
+    }
+}
+
+static void gw_global_rebuild_request_next_topology(void)
+{
+    if (!g_global_rebuild.active) {
+        return;
+    }
+    g_global_rebuild.state = GW_REBUILD_WAIT_TOPO;
+    gw_handle_topology_query();
+}
+
+void ble_gateway_on_rebuild_ctrl(uint16_t src_addr, const uint8_t *data, uint16_t len)
+{
+    if (!g_global_rebuild.active || data == NULL || len < 6) {
+        return;
+    }
+    if (data[0] != TOPO_MAGIC || data[2] != g_global_rebuild.session_id) {
+        return;
+    }
+
+    if (data[1] == TOPO_REBUILD_PREPARE_RESP && len >= 10) {
+        if (g_global_rebuild.state != GW_REBUILD_WAIT_PREPARE) {
+            return;
+        }
+        uint16_t target = ((uint16_t)data[3] << 8) | data[4];
+        uint8_t ok = data[5];
+        uint16_t parent = ((uint16_t)data[6] << 8) | data[7];
+        uint8_t parent_hop = data[8];
+        uint8_t my_hop = data[9];
+        if (target != g_global_rebuild.current_target || src_addr != target) {
+            return;
+        }
+
+        bool feasible = (ok != 0) && (parent != MESH_ADDR_UNASSIGNED) &&
+                        (my_hop != 0xFF) && (parent_hop < my_hop);
+        if (feasible) {
+            for (uint8_t i = 0; i < g_topo_collect.count; i++) {
+                if (g_topo_collect.nodes[i] == parent) {
+                    if (g_topo_collect.client_free[i] != 0xFF &&
+                        g_topo_collect.client_free[i] == 0) {
+                        feasible = false;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (!feasible) {
+            osal_printk("%s global rebuild PREPARE reject: target=0x%04X cand=0x%04X\r\n",
+                        BLE_GW_LOG, target, parent);
+            if (g_global_rebuild.processed_count < TOPO_MAX_NODES) {
+                g_global_rebuild.processed_nodes[g_global_rebuild.processed_count++] = target;
+            }
+            gw_global_rebuild_request_next_topology();
+            return;
+        }
+
+        uint8_t window_sec = g_global_rebuild.phase_window_sec;
+        if (window_sec == 0) {
+            window_sec = MESH_REBUILD_CONNECT_WINDOW_SEC;
+        }
+
+        uint8_t commit_target[10] = {
+            TOPO_MAGIC,
+            TOPO_REBUILD_COMMIT_TARGET,
+            g_global_rebuild.session_id,
+            (uint8_t)(g_global_rebuild.root_addr >> 8),
+            (uint8_t)(g_global_rebuild.root_addr & 0xFF),
+            (uint8_t)(target >> 8),
+            (uint8_t)(target & 0xFF),
+            (uint8_t)(parent >> 8),
+            (uint8_t)(parent & 0xFF),
+            window_sec
+        };
+        uint8_t commit_parent[10] = {
+            TOPO_MAGIC,
+            TOPO_REBUILD_COMMIT_PARENT,
+            g_global_rebuild.session_id,
+            (uint8_t)(g_global_rebuild.root_addr >> 8),
+            (uint8_t)(g_global_rebuild.root_addr & 0xFF),
+            (uint8_t)(target >> 8),
+            (uint8_t)(target & 0xFF),
+            (uint8_t)(parent >> 8),
+            (uint8_t)(parent & 0xFF),
+            window_sec
+        };
+        (void)mesh_send(target, commit_target, sizeof(commit_target));
+        (void)mesh_send(parent, commit_parent, sizeof(commit_parent));
+
+        g_global_rebuild.current_candidate_parent = parent;
+        g_global_rebuild.current_candidate_hop = parent_hop;
+        g_global_rebuild.state = GW_REBUILD_WAIT_RESULT;
+        g_global_rebuild.wait_deadline_ms = osal_get_tick_ms() + MESH_REBUILD_COMMIT_TIMEOUT_MS;
+
+        osal_printk("%s global rebuild COMMIT: target=0x%04X parent=0x%04X session=%u\r\n",
+                    BLE_GW_LOG, target, parent, g_global_rebuild.session_id);
+        return;
+    }
+
+    if (data[1] == TOPO_REBUILD_RESULT && len >= 8) {
+        if (g_global_rebuild.state != GW_REBUILD_WAIT_RESULT) {
+            return;
+        }
+        uint16_t target = ((uint16_t)data[3] << 8) | data[4];
+        uint8_t status = data[5];
+        uint16_t parent = ((uint16_t)data[6] << 8) | data[7];
+        if (target != g_global_rebuild.current_target || src_addr != target) {
+            return;
+        }
+
+        if (g_global_rebuild.processed_count < TOPO_MAX_NODES) {
+            g_global_rebuild.processed_nodes[g_global_rebuild.processed_count++] = target;
+        }
+        osal_printk("%s global rebuild RESULT: target=0x%04X status=%u parent=0x%04X\r\n",
+                    BLE_GW_LOG, target, status, parent);
+        gw_global_rebuild_request_next_topology();
+    }
+}
+
+/** 处理其他节点的拓扑响应 (TOPO_RESP) */
 void ble_gateway_on_topo_resp(const uint8_t *data, uint16_t len)
 {
     if (!g_topo_collect.active) return;
-    if (len < 5) return;
+    if (len < 8) return;
     uint16_t resp_addr = ((uint16_t)data[2] << 8) | data[3];
     uint8_t  nbr_cnt   = data[4];
+    uint8_t  root_hop  = data[5];
+    uint8_t  free_server = data[6];
+    uint8_t  free_client = data[7];
+
+    /* 记录处理前的节点数, 用于检测是否有新增 */
+    uint8_t old_count = g_topo_collect.count;
 
     /* 使用路由表/邻居表查询响应者的实际跳数, 而不是硬编码 2 */
     uint8_t resp_hop = mesh_route_get_hop_count(resp_addr);
     if (resp_hop == 0xFF) {
         resp_hop = 2; /* 路由表中无记录时保守估计 */
     }
-    topo_collect_add(resp_addr, resp_hop);
+    topo_collect_add(resp_addr, resp_hop, free_server, free_client);
 
-    uint16_t idx = 5;
-    for (uint8_t i = 0; i < nbr_cnt && idx + 1 < len; i++) {
+    /* v2 格式: 3字节/条目 [ADDR_HI, ADDR_LO, HOP]，兼容 v1 的 2字节/条目 */
+    uint8_t entry_size = (nbr_cnt > 0 && (len - 8) >= nbr_cnt * 3) ? 3 : 2;
+    uint16_t idx = 8;
+    for (uint8_t i = 0; i < nbr_cnt && idx + entry_size - 1 < len; i++) {
         uint16_t nbr = ((uint16_t)data[idx] << 8) | data[idx + 1];
-        topo_collect_add(nbr, resp_hop + 1); /* 响应者的邻居 = 响应者距离 + 1 */
-        idx += 2;
+        uint8_t hop_est;
+        if (entry_size >= 3) {
+            /* v2: 条目自带跳数, 网关到该节点 = 网关到响应者 + 响应者到该节点 */
+            uint8_t base_hop = (root_hop == 0xFF) ? resp_hop : root_hop;
+            if (base_hop == 0xFF) {
+                base_hop = 2;
+            }
+            hop_est = base_hop + data[idx + 2];
+        } else {
+            /* v1 兼容: 无跳数信息, 先查本地路由表, 找不到则用 resp_hop+1 保守估计 */
+            hop_est = mesh_route_get_hop_count(nbr);
+            if (hop_est == 0xFF) hop_est = resp_hop + 1;
+        }
+        if (hop_est > 15) hop_est = 15;
+        topo_collect_add(nbr, hop_est, 0xFF, 0xFF);
+        idx += entry_size;
     }
 
     /* 响应去重记录 (仅用于日志统计) */
@@ -787,57 +1025,76 @@ void ble_gateway_on_topo_resp(const uint8_t *data, uint16_t len)
         g_topo_collect.resp_src[g_topo_collect.resp_count++] = resp_addr;
     }
     g_topo_collect.last_resp_tick = osal_get_tick_ms();  /* O11: 记录最后响应时间 */
-    /* 不提前结束: TOPO_REQ 洪泛全网, 全网节点都会响应 (not just direct neighbors).
-     * 基于 expected_resps = nbr_count 的早期终止会在直连邻居响应到达后
-     * 立即结束, 丢失 2+ 跳节点的 TOPO_RESP.
-     * 改为始终等待超时 (TOPO_COLLECT_TIMEOUT_MS), 确保全网响应有足够时间到达. */
+
+    /* 实时推送: 每收到新节点的 TOPO_RESP, 立即将当前已收集的完整列表发给 APP. */
+    if (g_topo_collect.count != old_count) {
+        topo_collect_send_result();
+    }
+
+    osal_printk("%s topo resp detail: node=0x%04X hop=%u root_hop=%u free_srv=%u free_cli=%u neighbors=%u total=%u\r\n",
+                BLE_GW_LOG,
+                resp_addr,
+                resp_hop,
+                root_hop,
+                free_server,
+                free_client,
+                nbr_cnt,
+                g_topo_collect.count);
 }
 
-/**
- * @brief 拓扑收集超时检测，在主循环中周期性调用
- * @note  超过 TOPO_COLLECT_TIMEOUT_MS 后强制汇总已收集的结果并上报。
- *        F17: 当首次超时结果为 0 节点但连接池非空时，自动重试一次。
- *        这解决了以下场景: 首次 TOPO_REQ 因 mesh_addr 未填充或 SLE 发送
- *        暂时失败导致无响应，短暂延迟后连接已稳定可重试。
- */
+/** 拓扑收集超时检测，在主循环中周期性调用 */
 void ble_gateway_topo_tick(void)
 {
-    if (!g_topo_collect.active) return;
+    if (!g_topo_collect.active) {
+        gw_global_rebuild_tick();
+        return;
+    }
     uint32_t elapsed = osal_get_tick_ms() - g_topo_collect.start_time;
-    /* O11: 静默期早期终止 —— 已有响应且超过 1s 后 500ms 无新响应，视为全网已回复
-     * 避免始终等满 3000ms 浪费时间；多跳节点通常在 1s 内即可响应 */
-    if (g_topo_collect.resp_count > 0 && elapsed >= 1000 &&
+    /* O11: 静默期早期终止 —— 已有响应且静默一段时间后，视为全网已回复。 */
+    if (g_topo_collect.resp_count > 0 && elapsed >= 3000 &&
         g_topo_collect.last_resp_tick > 0 &&
-        (osal_get_tick_ms() - g_topo_collect.last_resp_tick) >= 500) {
-        osal_printk("%s topo early finish: %d RESPs, quiet 500ms\r\n",
+        (osal_get_tick_ms() - g_topo_collect.last_resp_tick) >= 3000 &&
+        (g_topo_collect.resp_count * 10 >= g_topo_collect.count * 8 ||
+         g_topo_collect.resp_count >= 14)) {
+        osal_printk("%s topo early finish: %d RESPs, quiet 3000ms\r\n",
                     BLE_GW_LOG, g_topo_collect.resp_count);
         g_topo_collect.active = 0;
         topo_collect_send_result();
+        topo_collect_send_detail();
+        topo_collect_send_complete();
+        gw_global_rebuild_start_from_topology();
         return;
     }
     if (elapsed >= TOPO_COLLECT_TIMEOUT_MS) {
         /* F17: 自动重试 — 首次 0 结果且有活跃连接时再试一次 */
-        if (g_topo_collect.count == 0 &&
-            !g_topo_collect.retry_done &&
-            mesh_transport_get_neighbor_count() > 0) {
-            osal_printk("%s topo retry: 0 nodes but %d conns, retrying...\r\n",
-                        BLE_GW_LOG, mesh_transport_get_neighbor_count());
+        /* F17-v2: 当收到的响应数 < 预采集(邻居+路由表)节点数时也重试, */
+        if (!g_topo_collect.retry_done &&
+            mesh_transport_get_neighbor_count() > 0 &&
+            (g_topo_collect.count == 0 ||
+             g_topo_collect.resp_count < g_topo_collect.count)) {
+            osal_printk("%s topo retry: %d/%d RESPs, %d conns, re-querying...\r\n",
+                        BLE_GW_LOG, g_topo_collect.resp_count, g_topo_collect.count,
+                        mesh_transport_get_neighbor_count());
             g_topo_collect.retry_done = 1;
             /* 重新预采集（mesh_addr 可能已通过 F17 快速填充） */
             uint16_t nbr_addrs[16];
             uint8_t nbr_count = mesh_transport_get_all_neighbor_addrs(nbr_addrs, 16);
-            for (uint8_t i = 0; i < nbr_count; i++) topo_collect_add(nbr_addrs[i], 1);
+            for (uint8_t i = 0; i < nbr_count; i++) topo_collect_add(nbr_addrs[i], 1, 0xFF, 0xFF);
             uint16_t rt_addrs[64];
             uint8_t rt_hops[64];
             uint8_t rt_count = mesh_route_get_all_destinations(rt_addrs, rt_hops, 64);
-            for (uint8_t i = 0; i < rt_count; i++) topo_collect_add(rt_addrs[i], rt_hops[i]);
+            for (uint8_t i = 0; i < rt_count; i++) topo_collect_add(rt_addrs[i], rt_hops[i], 0xFF, 0xFF);
             /* 重新广播 TOPO_REQ */
             uint16_t self_addr = mesh_get_my_addr();
             uint8_t topo_req[4] = { 0xFE, 0x01,
                                     (uint8_t)(self_addr >> 8), (uint8_t)(self_addr & 0xFF) };
             mesh_broadcast(topo_req, sizeof(topo_req));
+            osal_msleep(50);
+            mesh_broadcast(topo_req, sizeof(topo_req));
+            osal_msleep(50);
+            mesh_broadcast(topo_req, sizeof(topo_req));
             g_topo_collect.start_time = osal_get_tick_ms();
-            osal_printk("%s topo retry broadcast, pre-discovered %d nodes\r\n",
+            osal_printk("%s topo retry broadcast x3, pre-discovered %d nodes\r\n",
                         BLE_GW_LOG, g_topo_collect.count);
             return;
         }
@@ -846,40 +1103,27 @@ void ble_gateway_topo_tick(void)
                     g_topo_collect.retry_done ? " (after retry)" : "");
         g_topo_collect.active = 0;
         topo_collect_send_result();
+        topo_collect_send_detail();
+        topo_collect_send_complete();
+        gw_global_rebuild_start_from_topology();
     }
 }
 
-/* ════════════════════════════════════════════════════════════
- *  v2: 流控数据注入引擎
- *  本模块包含流控的所有核心函数:
- *  - fc_inject_data_pkt():  从缓存注入单个数据包到 Mesh
- *  - fc_send_checkpoint():  发送 CHECKPOINT 确认帧到目标节点
- *  - fc_send_end():         发送 END 结束帧到目标节点
- *  - fc_stop_turbo():       关闭 Turbo 模式恢复正常连接间隔
- *  - fc_notify_progress():  向 APP 发送传输进度通知
- *  - fc_adjust():           AIMD 拥塞控制算法 —— 根据丢包率调整窗口和延时
- *  - fc_start():            初始化并启动流控引擎
- * ════════════════════════════════════════════════════════════ */
+/* ════════════════════════════════════════════════════════════ */
 
-/**
- * @brief  从网关缓存中提取指定 seq 的数据包并注入 Mesh 网络
- * @param  seq  包序号 (0 开始，对应 FC 大包分包)
- * @note   O4 优化: 使用 IMG_FC_PKT_PAYLOAD 大包负载 + 16-bit 长度字段。
- *         Mesh 负载格式: [0x05(IMG_CMD_DATA), SEQ_HI, SEQ_LO, LEN_HI, LEN_LO, DATA...]
- */
-static void fc_inject_data_pkt(uint16_t seq)
+/** 从网关缓存中提取指定 seq 的数据包并注入 Mesh 网络 */
+static bool fc_inject_data_pkt(uint16_t seq)
 {
-    if (seq >= g_img_cache.fc_pkt_count) return;
+    if (seq >= g_img_cache.fc_pkt_count) return false;
 
     uint32_t offset = (uint32_t)seq * IMG_FC_PKT_PAYLOAD;
-    if (offset >= g_img_cache.total_bytes) return;
+    if (offset >= g_img_cache.total_bytes) return false;
 
     uint16_t remaining = g_img_cache.total_bytes - (uint16_t)offset;
     uint16_t pkt_len = (remaining >= IMG_FC_PKT_PAYLOAD) ?
                        IMG_FC_PKT_PAYLOAD : remaining;
 
-    /* static: 避免 485B 局部缓冲占用栈空间，MCAST 广播路径叠加 mesh_frame_t(520B)
-     * 总计超 1000B，加上 SLE SDK 内部栈消耗容易触发 panic */
+    /* static: 避免 485B 局部缓冲占用栈空间，MCAST 广播路径叠加 mesh_frame_t(520B) */
     static uint8_t mesh_buf[5 + IMG_FC_PKT_PAYLOAD];
     mesh_buf[0] = 0x05;  /* IMG_CMD_DATA: 图片数据包命令码 */
     mesh_buf[1] = (seq >> 8) & 0xFF;        /* 序号高字节 */
@@ -890,19 +1134,20 @@ static void fc_inject_data_pkt(uint16_t seq)
                    &g_img_cache.buf[offset], pkt_len);
 
     /* v3: 组播模式使用广播发送，单播使用定向注入 */
+    errcode_t ret;
     if (g_img_cache.is_multicast) {
-        mesh_broadcast(mesh_buf, 5 + pkt_len);
+        /* 预检: 无邻居时广播必定失败，提前返回避免无意义的底层调用 */
+        if (mesh_transport_get_neighbor_count() == 0) return false;
+        ret = mesh_broadcast(mesh_buf, 5 + pkt_len);
     } else {
         mesh_gateway_inject(g_img_cache.dst_addr, mesh_buf, 5 + pkt_len);
+        ret = ERRCODE_SUCC;  /* 单播错误由路由层重试处理 */
     }
     g_fc.total_injected++;
+    return (ret == ERRCODE_SUCC);
 }
 
-/**
- * @brief  发送 CHECKPOINT 帧到目标节点，请求报告已接收包数
- * @note   Mesh 负载: [0x08(IMG_CMD_CHECKPOINT), SEG_ID]
- *         发送时记录 chkpt_send_tick 用于 RTT 测量
- */
+/** 发送 CHECKPOINT 帧到目标节点，请求报告已接收包数 */
 static void fc_send_checkpoint(void)
 {
     uint8_t mesh_buf[2];
@@ -910,6 +1155,9 @@ static void fc_send_checkpoint(void)
     mesh_buf[1] = g_fc.seg_id;
     /* v3: 组播模式广播 CHECKPOINT，单播定向发送 */
     if (g_img_cache.is_multicast) {
+        /* 冗余双发: 广播 fire-and-forget 可能失败, 双发提高可靠性. */
+        mesh_broadcast(mesh_buf, 2);
+        osal_msleep(30);
         mesh_broadcast(mesh_buf, 2);
     } else {
         mesh_gateway_inject(g_img_cache.dst_addr, mesh_buf, 2);
@@ -920,11 +1168,7 @@ static void fc_send_checkpoint(void)
                 g_fc.chkpt_timeout, g_img_cache.is_multicast ? " [MCAST]" : "");
 }
 
-/**
- * @brief 发送 END 帧到目标节点，通知数据传输结束
- * @note  Mesh 负载: [0x06(IMG_CMD_END), CRC16_HI, CRC16_LO]
- *        目标节点收到后验证 CRC，回复 RESULT(0x86) 或 MISSING(0x87) 位图
- */
+/** 发送 END 帧到目标节点，通知数据传输结束 */
 static void fc_send_end(void)
 {
     uint8_t mesh_buf[3];
@@ -933,6 +1177,9 @@ static void fc_send_end(void)
     mesh_buf[2] = g_img_cache.crc16 & 0xFF;
     /* v3: 组播模式广播 END，单播定向发送 */
     if (g_img_cache.is_multicast) {
+        /* 冗余双发: END 是关键帧, 丢失会导致目标节点永远不回复 RESULT. */
+        mesh_broadcast(mesh_buf, 3);
+        osal_msleep(30);
         mesh_broadcast(mesh_buf, 3);
     } else {
         mesh_gateway_inject(g_img_cache.dst_addr, mesh_buf, 3);
@@ -941,25 +1188,19 @@ static void fc_send_end(void)
                 g_img_cache.is_multicast ? " [MCAST]" : "");
 }
 
-/**
- * @brief  F19: Turbo 控制帧全局序列号
- * @note   每次发送 TURBO ON/OFF 广播时递增，中继节点根据序列号过滤过时帧，
- *         防止旧 TURBO OFF 覆盖新 TURBO ON 导致传输速度骤降。
- */
+/** F19: Turbo 控制帧全局序列号 */
+#if MESH_TURBO_ENABLE
 static uint16_t g_turbo_seq = 0;
 
 /** @brief  O9: 延迟 TURBO OFF 广播的调度时间戳 (0=无待发) */
 static uint32_t g_turbo_off_scheduled_tick = 0;
 #define TURBO_OFF_COOLDOWN_MS  1000  /* O9: TURBO OFF 冷却期 (ms)，避免连续传输间的快速 ON/OFF 切换 */
+#endif
 
-/**
- * @brief  O2: 关闭 Turbo 模式，恢复正常 SLE 连接间隔
- * @note   F18: 自发自收 (hops=0) 未开启 Turbo，直接跳过
- *         O9:  正常传输完成时延迟广播 TURBO OFF，给后续传输留出冷却期
- *         紧急路径 (断连/取消/超限) 仍由 fc_stop_turbo_now() 立即关闭
- */
+/** O2: 关闭 Turbo 模式，恢复正常 SLE 连接间隔 */
 static void fc_stop_turbo(void)
 {
+#if MESH_TURBO_ENABLE
     /* F18: 自发自收时未开启 Turbo，无需关闭 */
     if (g_fc.transfer_hops == 0) {
         return;
@@ -968,13 +1209,13 @@ static void fc_stop_turbo(void)
     mesh_transport_set_turbo_mode(false);
     g_turbo_off_scheduled_tick = osal_get_tick_ms();
     if (g_turbo_off_scheduled_tick == 0) g_turbo_off_scheduled_tick = 1; /* 避免 0 误判为"无待发" */
+#endif
 }
 
-/**
- * @brief  紧急关闭 Turbo: 断连/取消/超限时立即广播 TURBO OFF
- */
+/** 紧急关闭 Turbo: 断连/取消/超限时立即广播 TURBO OFF */
 static void fc_stop_turbo_now(void)
 {
+#if MESH_TURBO_ENABLE
     g_turbo_off_scheduled_tick = 0;  /* O9: 取消任何待发的延迟 OFF */
     if (g_fc.transfer_hops == 0) {
         return;  /* F18: 自发自收未开启 Turbo */
@@ -985,15 +1226,10 @@ static void fc_stop_turbo_now(void)
                         (uint8_t)(g_turbo_seq >> 8), (uint8_t)(g_turbo_seq & 0xFF) };
     mesh_gateway_inject(0xFFFF, cmd, sizeof(cmd));
     osal_printk("%s O2 turbo OFF (seq=%d)\r\n", BLE_GW_LOG, g_turbo_seq);
+#endif
 }
 
-/**
- * @brief  发送传输进度通知给手机 APP
- * @param  phase     传输阶段: 0=首轮发送, 1=补包阶段
- * @param  rx_count  目标节点已收到的包数
- * @note   BLE 帧格式: AA 89 DST_ADDR(2) PHASE(1) RX_COUNT(2) TOTAL(2)
- *         APP 可据此显示进度条
- */
+/** 发送传输进度通知给手机 APP */
 static void fc_notify_progress(uint8_t phase, uint16_t rx_count)
 {
     if (!g_gw_connected || g_gw_notify_handle == 0) return;
@@ -1018,18 +1254,7 @@ static void fc_notify_progress(uint8_t phase, uint16_t rx_count)
     gatts_notify_indicate(g_gw_server_id, g_gw_conn_id, &param);
 }
 
-/**
- * @brief  根据丢包率调整流控窗口和延时 (AIMD 拥塞控制算法)
- *
- * @param  seg_sent  本段发送的总包数
- * @param  seg_rx    本段目标节点实际收到的包数 (从 CHECKPOINT_ACK 计算)
- *
- * @note   AIMD (Additive Increase / Multiplicative Decrease) 策略:
- *         - 0% 丢包: 慢启动阶段窗口翻倍，拥塞避免阶段线性增加 (ca_inc 按跳数缩放)
- *         - <15% 丢包: 保持参数不变 (容忍轻微丢包)
- *         - 15%-40% 丢包: 窗口减半 (MD)，延时 +10ms，切换到拥塞避免
- *         - >40% 丢包: 窗口重置为 FC_W_MIN，延时重置为 FC_D_MAX，回到慢启动
- */
+/** 根据丢包率调整流控窗口和延时 (AIMD 拥塞控制算法) */
 static void fc_adjust(uint16_t seg_sent, uint16_t seg_rx)
 {
     if (seg_sent == 0) return;
@@ -1050,8 +1275,7 @@ static void fc_adjust(uint16_t seg_sent, uint16_t seg_rx)
                 g_fc.phase = 1;  /* 达到慢启动阈值，转入拥塞避免阶段 */
             }
         } else {
-            /* O5+F10: 拥塞避免阶段: 窗口线性增加，增量按跳数缩放
-             * 1跳增 8, 2跳增 5, 3+跳增 3 —— 跳数越多増长越保守 */
+            /* O5+F10: 拥塞避免阶段: 窗口线性增加，增量按跳数缩放 */
             uint16_t ca_inc = (g_fc.transfer_hops <= 1) ? 8 :
                               (g_fc.transfer_hops == 2) ? 5 : 3;
             g_fc.window += ca_inc;
@@ -1091,29 +1315,17 @@ static void fc_adjust(uint16_t seg_sent, uint16_t seg_rx)
                 g_fc.ssthresh, g_fc.phase);
 }
 
-/**
- * @brief  初始化并启动流控注入引擎
- *
- * 在收到 APP 的 END 帧后调用，FAST 模式和 ACK 代理模式均使用此函数。
- * 核心逻辑:
- *   1. 查询目标节点的跳数 (hop count)
- *   2. 根据跳数自适应设置初始流控参数 (P0 优化)
- *   3. 检测 P3 fallback 场景 (远距离弱信号直连)
- *   4. 启动 Turbo 模式 (O2) 并广播通知中继节点
- *   5. 暂停 SLE 扫描 (P3) 减少射频干扰
- *
- * 跳数对应的初始参数:
- *   0跳 (自发自收): window=全部包, delay=0, ssthresh=99
- *   1跳 (直连):   window=20, delay=8ms, ssthresh=40, timeout=2500ms
- *   2跳 (1个中继): window=15, delay=10ms, ssthresh=20, timeout=5000ms
- *   3+跳 (2+个中继): window=12, delay=15ms, ssthresh=30, timeout=5000ms
- *   未知路由:   window=10, delay=10ms, ssthresh=20, timeout=3000ms
- *   P3 fallback: window=10, delay=30ms, ssthresh=10, timeout=5000ms
- *
- * @note   调用此函数后状态机进入 FC_START_WAIT，等待 start_delay ms 后切换到 FC_SENDING
- */
+/** 初始化并启动流控注入引擎 */
 static void fc_start(void)
 {
+    /* ── FC 预检: 检测网络就绪状态 ── */
+    bool net_unstable = !mesh_route_is_network_stable();
+    uint8_t nbr_count = mesh_transport_get_neighbor_count();
+    if (net_unstable || nbr_count == 0) {
+        osal_printk("%s FC preflight: net_stable=%d neighbors=%d → add 3s stabilization delay\r\n",
+                    BLE_GW_LOG, !net_unstable, nbr_count);
+    }
+
     (void)memset_s(&g_fc, sizeof(g_fc), 0, sizeof(g_fc));
 
     /* ---- v3: 组播模式使用保守参数 (广播到多节点，无法精确测跳数) ---- */
@@ -1124,25 +1336,19 @@ static void fc_start(void)
     uint16_t chkpt_to;
 
     if (g_img_cache.is_multicast) {
-        /* 组播: 不使用 Turbo (连接间隔保持 50ms)，参数更保守以保证链路稳定
-         * W=10: 较小窗口减少广播拥塞
-         * D=15: 包间延迟适配 50ms 连接间隔
-         * SS=15: 慢启动阈值适中
-         * TO=10000: 多节点回复需要更长等待 (广播到多个 2-3 跳节点，
-         *   首次 CHKPT 需要等待远端节点收完整窗口数据再回复) */
-        hops = 2;
+        /* 组播: 不使用 Turbo (连接间隔保持 50ms)，参数面向 5+ 跳深度网络 */
+        hops = 5;
         w_init = 10;
-        d_init = 15;
+        d_init = 20;
         ss_init = 15;
-        chkpt_to = 10000;
+        chkpt_to = 8000;  /* 5+ 跳网络中广播回复可能需要 3-5s，留足余量确保可靠 */
         osal_printk("%s FC MCAST mode: %d targets, using conservative params\r\n",
                     BLE_GW_LOG, g_img_cache.target_count);
     } else {
     /* ---- P0: 根据目标节点跳数自适应初始参数 (单播) ---- */
     hops = mesh_route_get_hop_count(g_img_cache.dst_addr);
 
-    /* F13+F20: 自发自收检测 —— 仅当目标地址等于本节点时才走本地快速路径
-     * F20: 移除 hops==0xFF 条件，避免路由丢失时误判远端节点为自发自收 */
+    /* F13+F20: 自发自收检测 —— 仅当目标地址等于本节点时才走本地快速路径 */
     uint16_t my_addr = mesh_get_my_addr();
     if (g_img_cache.dst_addr == my_addr) {
         hops = 0;
@@ -1181,23 +1387,28 @@ static void fc_start(void)
         /* O8: 2 跳 (1 个中继): Turbo 7.5ms 允许更高吞吐 */
         w_init = 20;  d_init = 7;   ss_init = 30;
         chkpt_to = FC_CHKPT_TIMEOUT_2HOP;
-    } else if (hops >= 3 && hops != 0xFF) {
-        /* O8: 3+ 跳 (2+ 个中继): Turbo 7.5ms + 5ms tick 允许减小延时 */
+    } else if (hops >= 3 && hops <= 4) {
+        /* 3-4 跳 (2-3 个中继): Turbo 7.5ms + 5ms tick */
         w_init = 15;  d_init = 10;  ss_init = 30;
         chkpt_to = FC_CHKPT_TIMEOUT_3HOP;
+    } else if (hops >= 5 && hops != 0xFF) {
+        /* 5+ 跳 (4+ 个中继): 稳定性优先，更保守参数 */
+        w_init = 12;  d_init = 15;  ss_init = 20;
+        chkpt_to = FC_CHKPT_TIMEOUT_5HOP;
     } else {
-        /* O8+F29b: 路由未知 (hops=0xFF): 使用 3+ 跳保守参数
-         * 路由丢失后 RREQ 重建通常得到 3+ 跳路径，
-         * 用 2-hop 参数 (TO=2500) 极易超时，改用 3-hop 保守值 */
-        w_init = 15;  d_init = 10;  ss_init = 30;
-        chkpt_to = FC_CHKPT_TIMEOUT_3HOP;
+        /* O8+F29b: 路由未知 (hops=0xFF): 使用 5+ 跳最保守参数 */
+        w_init = 12;  d_init = 15;  ss_init = 20;
+        chkpt_to = FC_CHKPT_TIMEOUT_5HOP;
     }
     } /* end of: if (g_img_cache.is_multicast) ... else { ... } */
 
-    /* O8: 根据跳数动态设置 START 延时 (O6+F16 基础上缩短)
-     * Turbo 7.5ms 间隔传播更快，减少等待时间
-     * 1跳=200ms, 2跳=300ms, 3+跳=500ms */
-    uint16_t start_delay = (hops <= 1) ? 200 : (hops == 2) ? 300 : 500;
+    /* O8: 根据跳数动态设置 START 延时 (O6+F16 基础上缩短) */
+    uint16_t start_delay = (hops <= 1) ? 200 : (hops == 2) ? 300 : (hops <= 4) ? 500 : 800;
+
+    /* FC 预检: 网络不稳定时追加 3s 等待，让路由和邻居连接恢复 */
+    if (net_unstable || nbr_count == 0) {
+        start_delay += 3000;
+    }
 
     g_fc.state        = FC_START_WAIT;
     g_fc.window       = w_init;
@@ -1225,19 +1436,15 @@ static void fc_start(void)
     /* v3: MCAST CHKPT_ACK 累计初始化 */
     if (g_img_cache.is_multicast) {
         g_fc.mcast_slow_detected = 0;  /* 方案E: 每次新传输重置慢节点标志 */
+        g_fc.mcast_full_resend_count = 0;
         mcast_reset_ack_tracking();
     }
 
     g_mesh_log_suppress = true;     /* P1: 抑制 Mesh 层冗余日志，减少串口占用 */
     sle_uart_pause_scan();           /* P3: 暂停 SLE 扫描，减少射频干扰提高传输可靠性 */
 
-    /* O2: 本节点进入 Turbo 模式 + 广播通知全网中继节点同步切换
-     * F18: 自发自收 (hops=0) 无需中继，跳过 Turbo 广播避免乱序竞态
-     * F19: 广播帧携带序列号，中继节点据此过滤过时帧
-     * O9:  取消前一次传输遗留的延迟 TURBO OFF
-     * MCAST: 组播模式不使用 Turbo! 广播到多节点同时加速所有连接，
-     *        SLE 调度器压力翻倍，频繁触发 supervision timeout (disc_reason:0x7)。
-     *        组播使用默认连接间隔 (50ms)，牺牲速度换取链路稳定性。 */
+    /* O2: Turbo 模式已禁用，保持常规连接间隔传输 */
+#if MESH_TURBO_ENABLE
     g_turbo_off_scheduled_tick = 0;  /* O9: 取消待发的延迟 OFF */
     if (hops != 0 && !g_img_cache.is_multicast) {
         mesh_transport_set_turbo_mode(true);
@@ -1246,17 +1453,14 @@ static void fc_start(void)
                                   (uint8_t)(g_turbo_seq >> 8), (uint8_t)(g_turbo_seq & 0xFF) };
         mesh_broadcast(turbo_cmd, 4);
     }
+#endif
 
     osal_printk("%s FC start: %d pkts, hops=%d W=%d D=%d SS=%d TO=%d startDelay=%d\r\n",
                 BLE_GW_LOG, g_img_cache.fc_pkt_count, hops,
                 g_fc.window, g_fc.delay_ms, g_fc.ssthresh, g_fc.chkpt_timeout,
                 start_delay);
 
-    /* O10: 自发自收直接路径 —— 跳过逐包 mesh 回环，直接 memcpy + CRC 校验
-     * 旧路径 (逐包 fc_inject_data_pkt → loopback → image_receiver) 在首次传输时
-     * 偶尔出现 CRC 不匹配 (数据路径中疑似任务切换/优先级抢占导致)。
-     * 新路径直接从 g_img_cache.buf memcpy 到 s_img_buf，CRC 在源端预校验，
-     * 完全消除中间环节的数据损坏风险，同时速度更快 (<1ms vs ~100ms)。 */
+    /* O10: 自发自收直接路径 —— 跳过逐包 mesh 回环，直接 memcpy + CRC 校验 */
     if (hops == 0) {
         /* 从 start_payload 解析图片参数 */
         uint16_t img_w = 0, img_h = 0;
@@ -1299,32 +1503,17 @@ static void fc_start(void)
     }
 }
 
-/**
- * @brief  查询流控引擎是否活跃
- * @return true=流控传输进行中, false=空闲
- * @note   P4: 主循环中用于决定是否需要快速 tick (活跃时 1ms tick，空闲时普通 tick)
- */
+/** 查询流控引擎是否活跃 */
 bool ble_gateway_fc_is_active(void)
 {
     return g_fc.state != FC_IDLE;
 }
 
-/**
- * @brief  流控状态机 tick 函数 —— 在主循环中周期性调用
- *
- * 驱动整个流控状态机的运行，包括:
- * - FC_START_WAIT: 等待 START 传播延时到期
- * - FC_SENDING:    根据包间延时批量发送数据包，段发完后发 CHECKPOINT
- * - FC_WAIT_CHKPT: 等待 CHECKPOINT_ACK，同时流水线预发下段数据 (O1)
- * - FC_SEND_END:   发送 END 帧
- * - FC_WAIT_RESULT: 等待 RESULT 或 MISSING，超时重发 END
- * - FC_RETRANSMIT: 根据 MISSING 位图补发缺失包
- *
- * @note   建议流控活跃时每 1ms 调用一次 (配合 FC_PKTS_PER_TICK 充分利用带宽)
- */
+/** 流控状态机 tick 函数 —— 在主循环中周期性调用 */
 void ble_gateway_img_tick(void)
 {
-    /* O9: 延迟 TURBO OFF 广播 —— 在冷却期到期且无新 FC 启动时实际发出 */
+    /* O9: Turbo 模式已禁用，无需延迟 OFF 广播 */
+#if MESH_TURBO_ENABLE
     if (g_turbo_off_scheduled_tick != 0 && g_fc.state == FC_IDLE) {
         uint32_t elapsed = osal_get_tick_ms() - g_turbo_off_scheduled_tick;
         if (elapsed >= TURBO_OFF_COOLDOWN_MS) {
@@ -1336,11 +1525,30 @@ void ble_gateway_img_tick(void)
             osal_printk("%s O9 deferred turbo OFF (seq=%d)\r\n", BLE_GW_LOG, g_turbo_seq);
         }
     }
+#endif
 
-    /* WiFi FC 触发: WiFi 任务写完图片并设置 pending 标志后，由此处启动 FC */
-    if (g_wifi_fc_pending && g_fc.state == FC_IDLE) {
-        g_wifi_fc_pending = false;
-        fc_start();
+    /* 组播失败→单播回退: FC 空闲时启动下一个失败节点的单播重试 */
+    if (g_fc.state == FC_IDLE && g_img_cache.unicast_fallback && g_img_cache.active) {
+        if (!mcast_start_unicast_fallback()) {
+            /* 所有失败节点已重试完毕 */
+            g_img_cache.unicast_fallback = 0;
+            g_img_cache.active = 0;
+            /* 最终统计 */
+            uint8_t ok = 0, fail = 0;
+            for (uint8_t i = 0; i < g_img_cache.target_count; i++) {
+                if (g_img_cache.target_done[i] == 1) ok++; else fail++;
+            }
+            osal_printk("%s FALLBACK complete: %d/%d OK, %d failed\r\n",
+                        BLE_GW_LOG, ok, g_img_cache.target_count, fail);
+            /* 回退全部完成后触发网关自身墨水屏刷新 */
+            if (g_img_cache.gw_epaper_pending && g_img_cache.total_bytes > 0) {
+                g_img_cache.gw_epaper_pending = 0;
+                epaper_trigger_mesh_image(g_img_cache.buf, IMG_GW_CACHE_SIZE,
+                                          g_img_cache.img_width, g_img_cache.img_height,
+                                          g_img_cache.img_mode, g_img_cache.total_bytes);
+            }
+        }
+        return;
     }
 
     if (g_fc.state == FC_IDLE) return;
@@ -1355,17 +1563,15 @@ void ble_gateway_img_tick(void)
     /* ── 等待 START 传播: 延时 start_delay ms 让目标节点和中继做好准备 ── */
     case FC_START_WAIT:
         if (now - g_fc.state_tick >= g_fc.start_delay) {
-            /* F23: 组播模式下，在开始发数据前重播 MCAST_START
-             * 网络拓扑可能在缓存期间发生变化（节点断连/重连），
-             * 重播确保新上线的节点也进入接收状态 */
+            /* F23: 组播模式下，在开始发数据前重播 MCAST_START */
             if (g_img_cache.is_multicast && g_img_cache.mcast_start_len > 0) {
+                /* 冗余双发确保深层节点收到 */
                 mesh_broadcast(g_img_cache.mcast_start_frame, g_img_cache.mcast_start_len);
-                osal_printk("%s FC MCAST_START re-broadcast before data\r\n", BLE_GW_LOG);
+                osal_msleep(30);
+                mesh_broadcast(g_img_cache.mcast_start_frame, g_img_cache.mcast_start_len);
+                osal_printk("%s FC MCAST_START re-broadcast x2 before data\r\n", BLE_GW_LOG);
             }
-            /* F29a: 单播模式下重新注入 START 命令
-             * 原始 START (在 IMG_START 缓存时注入) 可能因路由不稳定而丢失，
-             * 导致目标节点不在接收状态，后续所有 CHKPT 被 ignore。
-             * 在 FC 数据发送前补发一次 START 确保目标已就绪 */
+            /* F29a: 单播模式下重新注入 START 命令 */
             if (!g_img_cache.is_multicast && g_img_cache.start_len > 0) {
                 uint8_t sbuf[16];
                 sbuf[0] = 0x04;
@@ -1394,6 +1600,23 @@ void ble_gateway_img_tick(void)
 
     /* ── 发送当前段数据包: 按包间延时逐批发送，段发完后发 CHECKPOINT ── */
     case FC_SENDING: {
+        /* 发送失败暂停: 连续多次广播失败 (无邻居/SLE 断连)，等待网络恢复 */
+        if (g_fc.send_fail_streak >= FC_SEND_FAIL_PAUSE) {
+            if ((now - g_fc.last_pkt_tick) < FC_SEND_FAIL_PAUSE_MS) {
+                break;  /* 暂停中，等待 2s */
+            }
+            /* 暂停到期，尝试恢复。如果仍无邻居则继续暂停 */
+            if (mesh_transport_get_neighbor_count() == 0) {
+                g_fc.last_pkt_tick = now;  /* 重置暂停计时 */
+                osal_printk("%s FC send-fail pause: still no neighbors, continue waiting\r\n",
+                            BLE_GW_LOG);
+                break;
+            }
+            osal_printk("%s FC send-fail pause ended, resuming (neighbors=%d)\r\n",
+                        BLE_GW_LOG, mesh_transport_get_neighbor_count());
+            g_fc.send_fail_streak = 0;
+        }
+
         /* P4: 包间延时门控 —— 距上次发包未达 delay_ms 则不发送 */
         if (g_fc.delay_ms > 0 && (now - g_fc.last_pkt_tick) < g_fc.delay_ms) {
             break;
@@ -1409,12 +1632,22 @@ void ble_gateway_img_tick(void)
         }
 
         if (g_fc.next_seq < seg_end) {
-            /* O3: 每 tick 批量发送多包
-             * F30: MCAST 广播模式下每包发给 N 个邻居, 限制 burst=1 降低 SLE TX 负载 */
+            /* O3: 每 tick 批量发送多包 */
             uint8_t burst = g_img_cache.is_multicast ? 1 : FC_PKTS_PER_TICK;
             while (burst > 0 && g_fc.next_seq < seg_end) {
                 if (mesh_transport_is_sle_busy()) break;  /* F30: 每包前检查拥塞 */
-                fc_inject_data_pkt(g_fc.next_seq);
+                bool ok = fc_inject_data_pkt(g_fc.next_seq);
+                if (ok) {
+                    g_fc.send_fail_streak = 0;
+                } else {
+                    g_fc.send_fail_streak++;
+                    if (g_fc.send_fail_streak >= FC_SEND_FAIL_PAUSE) {
+                        osal_printk("%s FC send-fail streak=%d, pausing %dms\r\n",
+                                    BLE_GW_LOG, g_fc.send_fail_streak, FC_SEND_FAIL_PAUSE_MS);
+                        g_fc.last_pkt_tick = now;
+                        break;  /* 跳出 burst 循环，进入暂停 */
+                    }
+                }
                 g_fc.next_seq++;
                 burst--;
             }
@@ -1422,8 +1655,7 @@ void ble_gateway_img_tick(void)
         }
 
         if (g_fc.next_seq >= seg_end) {
-            /* F21: 自发自收时 ACK 可能已在 SENDING 期间到达并暂存
-             * 此时无需发 CHECKPOINT，直接以暂存的 ACK 进入处理流程 */
+            /* F21: 自发自收时 ACK 可能已在 SENDING 期间到达并暂存 */
             if (g_fc.ack_arrived && g_fc.transfer_hops == 0) {
                 g_fc.chkpt_retry = 0;
                 g_fc.state = FC_WAIT_CHKPT;
@@ -1432,10 +1664,7 @@ void ble_gateway_img_tick(void)
                 g_fc.pipeline_seq = g_fc.next_seq;
                 /* ack_arrived 保留为 1，tick 函数立即处理 */
             } else {
-                /* 本段发完 → 发送 CHECKPOINT 请求目标报告已收包数
-                 * 注意: ack_arrived 必须在 fc_send_checkpoint 之前清零，
-                 * 因为 1 跳直连时 CHKPT→ACK 可能在 fc_send_checkpoint 内同步完成，
-                 * 若在之后清零会丢弃刚到达的 ACK 导致不必要的超时等待 */
+                /* 本段发完 → 发送 CHECKPOINT 请求目标报告已收包数 */
                 g_fc.ack_arrived = 0;
                 if (g_img_cache.is_multicast) {
                     mcast_reset_ack_tracking();
@@ -1463,11 +1692,16 @@ void ble_gateway_img_tick(void)
             uint16_t pipe_limit = g_fc.next_seq + g_fc.window;
             if (pipe_limit > g_img_cache.fc_pkt_count) pipe_limit = g_img_cache.fc_pkt_count;
             if (g_fc.pipeline_seq < pipe_limit &&
+                g_fc.send_fail_streak < FC_SEND_FAIL_PAUSE &&
                 (g_fc.delay_ms == 0 || (now - g_fc.last_pkt_tick) >= g_fc.delay_ms)) {
                 uint8_t burst = g_img_cache.is_multicast ? 1 : FC_PKTS_PER_TICK;
                 while (burst > 0 && g_fc.pipeline_seq < pipe_limit) {
                     if (mesh_transport_is_sle_busy()) break;
-                    fc_inject_data_pkt(g_fc.pipeline_seq);
+                    if (!fc_inject_data_pkt(g_fc.pipeline_seq)) {
+                        g_fc.send_fail_streak++;
+                        break;  /* 发送失败，停止预发 */
+                    }
+                    g_fc.send_fail_streak = 0;
                     g_fc.pipeline_seq++;
                     burst--;
                 }
@@ -1488,9 +1722,7 @@ void ble_gateway_img_tick(void)
                     g_fc.rttvar  = rtt_sample / 2;
                     g_fc.rtt_valid = 1;
                 } else {
-                    /* RFC 6298 EWMA (Exponentially Weighted Moving Average) 更新:
-                     * RTTVAR = (1-β)*RTTVAR + β*|SRTT - sample|
-                     * SRTT   = (1-α)*SRTT   + α*sample */
+                    /* RFC 6298 EWMA (Exponentially Weighted Moving Average) 更新: */
                     int32_t delta = rtt_sample - g_fc.srtt;
                     if (delta < 0) delta = -delta;
                     g_fc.rttvar = g_fc.rttvar
@@ -1526,8 +1758,7 @@ void ble_gateway_img_tick(void)
             /* 通知 APP 进度 */
             fc_notify_progress(0, g_fc.ack_rx_count);
 
-            /* F24: 接收方已收齐全部数据时，跳过剩余段直接发 END
-             * 安全检查: ack_rx_count 不能超过 fc_pkt_count+5 (防止 0xFFFF 误触发) */
+            /* F24: 接收方已收齐全部数据时，跳过剩余段直接发 END */
             if (g_fc.ack_rx_count >= g_img_cache.fc_pkt_count &&
                 g_fc.ack_rx_count <= g_img_cache.fc_pkt_count + 5) {
                 g_fc.state = FC_SEND_END;
@@ -1551,8 +1782,7 @@ void ble_gateway_img_tick(void)
                 if (seg_end > g_img_cache.fc_pkt_count) seg_end = g_img_cache.fc_pkt_count;
 
                 if (g_fc.next_seq >= seg_end) {
-                    /* O1: 流水线已覆盖整段 → 直接发 CHKPT，无需切换到 SENDING 状态
-                     * ack_arrived 在 fc_send_checkpoint 前清零 (同 FC_SENDING 修复) */
+                    /* O1: 流水线已覆盖整段 → 直接发 CHKPT，无需切换到 SENDING 状态 */
                     g_fc.ack_arrived = 0;
                     if (g_img_cache.is_multicast) {
                         mcast_reset_ack_tracking();
@@ -1579,28 +1809,28 @@ void ble_gateway_img_tick(void)
             }
             }  /* end F24 else (not all received) */
         } else if (now - g_fc.state_tick >= g_fc.chkpt_timeout) {
-            /* MCAST: 超时前已有部分节点响应 → 直接使用部分响应数据推进 FC
-             * 方案E: 超时意味着有节点掉队，标记 slow_detected 使后续段自动降级为多数派 */
+            /* MCAST: 超时前已有部分节点响应 → 直接使用部分响应数据推进 FC */
             if (g_img_cache.is_multicast && g_fc.mcast_ack_count > 0 && !g_fc.ack_arrived) {
                 g_fc.mcast_slow_detected = 1;
-                g_fc.chkpt_retry = 1;  /* P0: 标记为重传，使 Karn 算法跳过此次 RTT 样本，
-                                        * 避免超时时长 (10s) 污染 SRTT → 后续 TO 全部钉在上限 */
-                osal_printk("%s FC MCAST CHKPT timeout: %d/%d responded, min_rx=%d → slow detected, quorum降级\r\n",
+                g_fc.chkpt_retry = 1;  /* P0: 标记为重传，使 Karn 算法跳过此次 RTT 样本， */
+                osal_printk("%s FC MCAST CHKPT timeout: %d/%d responded, min_rx=%d → advance with partial\r\n",
                             BLE_GW_LOG, g_fc.mcast_ack_count, g_fc.mcast_expected_acks,
                             g_fc.mcast_min_rx);
                 g_fc.noprogress_count = 0;
                 g_fc.ack_arrived  = 1;
                 g_fc.ack_rx_count = g_fc.mcast_min_rx;
+                g_fc.retry_round = 0;  /* 有部分响应 = 有进展，重置放弃计数器 */
                 /* 下次 tick 的 ack_arrived 分支会处理 ACK 进展 */
                 break;
             }
 
             g_fc.chkpt_retry++;
+            uint8_t chkpt_max = g_img_cache.is_multicast ? FC_CHKPT_MAX_RETRY_MCAST : FC_CHKPT_MAX_RETRY;
             osal_printk("%s FC CHKPT timeout seg=%d retry=%d/%d (TO=%d)\r\n",
                         BLE_GW_LOG, g_fc.seg_id, g_fc.chkpt_retry,
-                        FC_CHKPT_MAX_RETRY, g_fc.chkpt_timeout);
+                        chkpt_max, g_fc.chkpt_timeout);
 
-            if (g_fc.chkpt_retry <= FC_CHKPT_MAX_RETRY) {
+            if (g_fc.chkpt_retry <= chkpt_max) {
                 /* 指数退避: 每次超时 RTO 翻倍 (TCP Karn 算法)，避免持续假超时 */
                 uint16_t new_to = g_fc.chkpt_timeout * 2;
                 if (new_to > FC_RTO_MAX) new_to = FC_RTO_MAX;
@@ -1612,8 +1842,23 @@ void ble_gateway_img_tick(void)
             } else {
                 /* CHECKPOINT 多次无响应 —— 视为严重拥塞，重置参数并重发整段 */
                 g_fc.retry_round++;
-                /* F29c: 总重置次数限制防止 FC 无限卡死
-                 * 每次 CHKPT 耗尽 (3 次超时) 计为一轮，超过 MAX_RETRY 轮后放弃 */
+                /* O16: MCAST 时若所有未完成节点均无路由，加速放弃避免无意义重试 */
+                if (g_img_cache.is_multicast && g_fc.retry_round <= IMG_GW_MAX_RETRY) {
+                    bool all_undone_unreachable = true;
+                    uint16_t my_addr_chk = mesh_get_my_addr();
+                    for (uint8_t ui = 0; ui < g_img_cache.target_count; ui++) {
+                        if (g_img_cache.target_done[ui] != 0) continue;
+                        if (g_img_cache.target_addrs[ui] == my_addr_chk) continue;
+                        uint8_t hop = mesh_route_get_hop_count(g_img_cache.target_addrs[ui]);
+                        if (hop != 0xFF) { all_undone_unreachable = false; break; }
+                    }
+                    if (all_undone_unreachable) {
+                        osal_printk("%s FC MCAST CHKPT: all undone nodes unreachable, fast give-up\r\n",
+                                    BLE_GW_LOG);
+                        g_fc.retry_round = IMG_GW_MAX_RETRY + 1;
+                    }
+                }
+                /* F29c: 总重置次数限制防止 FC 无限卡死 */
                 if (g_fc.retry_round > IMG_GW_MAX_RETRY) {
                     osal_printk("%s FC give up: %d CHKPT resets without progress\r\n",
                                 BLE_GW_LOG, g_fc.retry_round);
@@ -1621,8 +1866,24 @@ void ble_gateway_img_tick(void)
                     g_mesh_log_suppress = false;
                     sle_uart_resume_scan();
                     fc_stop_turbo_now();
+                    if (g_img_cache.unicast_fallback) {
+                        mcast_fallback_on_fc_done(0x02);
+                        break;
+                    }
+                    /* O16: MCAST CHKPT 放弃 → 标记未完成节点为失败并触发单播回退 */
+                    if (g_img_cache.is_multicast) {
+                        for (uint8_t fi = 0; fi < g_img_cache.target_count; fi++) {
+                            if (g_img_cache.target_done[fi] == 0) {
+                                g_img_cache.target_done[fi] = 2;
+                                g_img_cache.completed_count++;
+                                mcast_notify_progress(g_img_cache.target_addrs[fi], 0x02);
+                            }
+                        }
+                        if (mcast_check_and_start_fallback()) {
+                            break;
+                        }
+                    }
                     g_img_cache.active = 0;
-                    if (g_wifi_fc_result == -1) g_wifi_fc_result = 1;  /* WiFi FC 失败 */
                     /* F29d: 通知 APP 传输超时，防止 APP 永久等待 RESULT */
                     if (g_gw_connected && g_gw_notify_handle != 0) {
                         uint8_t fail_frame[5] = { 0xAA, 0x86,
@@ -1643,8 +1904,7 @@ void ble_gateway_img_tick(void)
                 g_fc.phase = 0;
                 g_fc.chkpt_retry = 0;  /* F29c: 重置 per-segment 计数器 */
 
-                /* P21: CHKPT 耗尽可能是 START 丢失导致目标不在接收状态，
-                 * 补发 START 后再重发段数据，确保目标能正常接收 */
+                /* P21: CHKPT 耗尽可能是 START 丢失导致目标不在接收状态， */
                 if (!g_img_cache.is_multicast && g_img_cache.start_len > 0) {
                     uint8_t sbuf[16];
                     sbuf[0] = 0x04;
@@ -1662,12 +1922,13 @@ void ble_gateway_img_tick(void)
                 /* 回到段起点重发 */
                 g_fc.next_seq = g_fc.seg_start;
                 g_fc.pipeline_seq = g_fc.seg_start;  /* O1: 重置流水线 */
-                g_fc.seg_id++;
+                /* g_fc.seg_id++ 已移除: 重发同一段不应改变段编号 */
                 g_fc.state = FC_SENDING;
                 g_fc.last_pkt_tick = now;
 
-                osal_printk("%s FC resend seg from %d, W=%d D=%d\r\n",
-                            BLE_GW_LOG, g_fc.seg_start, g_fc.window, g_fc.delay_ms);
+                osal_printk("%s FC resend seg from %d, W=%d D=%d (seg_id=%d keep)\r\n",
+                            BLE_GW_LOG, g_fc.seg_start, g_fc.window, g_fc.delay_ms,
+                            g_fc.seg_id);
             }
         }
         break;
@@ -1683,10 +1944,7 @@ void ble_gateway_img_tick(void)
     /* ── 等待 RESULT(0x86) 或 MISSING(0x87): 目标节点验证后回复结果 ── */
     case FC_WAIT_RESULT:
         if (g_img_cache.is_multicast) {
-            /* ── v3: 组播模式 WAIT_RESULT ──
-             * 等待所有目标节点回复，收集 RESULT 和 MISSING。
-             * 由 ble_gateway_send_image_response() 异步处理每个响应。
-             * 此处仅做超时检测和状态迁移。 */
+            /* ── v3: 组播模式 WAIT_RESULT ── */
             if (g_img_cache.completed_count >= g_img_cache.target_count) {
                 /* 所有目标已完成（在 send_image_response 中已处理清理）*/
                 break;
@@ -1707,11 +1965,29 @@ void ble_gateway_img_tick(void)
                     osal_printk("%s FC MCAST RESULT timeout, round=%d (%d/%d done)\r\n",
                                 BLE_GW_LOG, g_fc.retry_round,
                                 g_img_cache.completed_count, g_img_cache.target_count);
-                    if (g_fc.retry_round > IMG_GW_MAX_RETRY) {
-                        /* 放弃：将未完成的目标标记为超时 */
+
+                    /* 快速放弃检查: 若所有未完成节点均无路由 (连接已断/僵尸已清理), */
+                    {
+                        bool all_undone_unreachable = true;
+                        uint16_t my_addr = mesh_get_my_addr();
+                        for (uint8_t ui = 0; ui < g_img_cache.target_count; ui++) {
+                            if (g_img_cache.target_done[ui] != 0) continue;
+                            if (g_img_cache.target_addrs[ui] == my_addr) continue;
+                            uint8_t hop = mesh_route_get_hop_count(g_img_cache.target_addrs[ui]);
+                            if (hop != 0xFF) { all_undone_unreachable = false; break; }
+                        }
+                        if (all_undone_unreachable && g_fc.retry_round <= FC_MCAST_MAX_ROUND) {
+                            osal_printk("%s FC MCAST: all undone nodes unreachable, fast give-up\r\n",
+                                        BLE_GW_LOG);
+                            g_fc.retry_round = FC_MCAST_MAX_ROUND + 1;
+                        }
+                    }
+
+                    if (g_fc.retry_round > FC_MCAST_MAX_ROUND) {
+                        /* 放弃：将未完成的目标标记为 MCAST 失败 (done=2, 而非 3) */
                         for (uint8_t i = 0; i < g_img_cache.target_count; i++) {
                             if (g_img_cache.target_done[i] == 0) {
-                                g_img_cache.target_done[i] = 3; /* 超时 */
+                                g_img_cache.target_done[i] = 2; /* MCAST 失败 */
                                 g_img_cache.completed_count++;
                                 mcast_notify_progress(g_img_cache.target_addrs[i], 0x02);
                             }
@@ -1720,6 +1996,11 @@ void ble_gateway_img_tick(void)
                         g_mesh_log_suppress = false;
                         sle_uart_resume_scan();
                         fc_stop_turbo_now();
+                        /* 尝试单播回退: 对失败/超时节点逐个重试 */
+                        if (mcast_check_and_start_fallback()) {
+                            break;  /* fallback 激活，tick loop 接管 */
+                        }
+                        /* 无需回退或全部成功，正常清理 */
                         /* 传输放弃但数据完整，仍触发网关自身墨水屏刷新 */
                         if (g_img_cache.gw_epaper_pending && g_img_cache.total_bytes > 0) {
                             g_img_cache.gw_epaper_pending = 0;
@@ -1730,23 +2011,49 @@ void ble_gateway_img_tick(void)
                                                       g_img_cache.img_mode, g_img_cache.total_bytes);
                         }
                         g_img_cache.active = 0;
-                    } else if (g_fc.retry_round <= 2) {
-                        /* O15: 轻量重试 - 仅重发 END，避免不必要的全量重发
-                         * 多数节点可能已收到完整数据但 END 丢失;
-                         * 重发 END 后: 数据完整的节点回 RESULT, 数据不完整的回 MISSING */
+                    } else if (g_fc.retry_round <= FC_MCAST_LIGHT_ROUND) {
+                        /* O15: 轻量重试 - 仅重发 END，避免不必要的全量重发 */
                         fc_send_end();
                         g_fc.state_tick = now;
                         osal_printk("%s FC MCAST: light retry (END only), round %d\r\n",
                                     BLE_GW_LOG, g_fc.retry_round);
                     } else {
-                        /* F23: 重播 MCAST_START + 重发全部数据
-                         * 未响应的节点可能从未收到最初的 MCAST_START (网络拓扑变化导致)，
-                         * 需要重播 START 后再重发完整数据，让它们从头开始接收 */
+                        /* F23: 重播 MCAST_START + 重发全部数据 */
                         if (g_img_cache.mcast_start_len > 0) {
                             mesh_broadcast(g_img_cache.mcast_start_frame,
                                            g_img_cache.mcast_start_len);
                             osal_printk("%s FC MCAST_START re-broadcast (retry round %d)\r\n",
                                         BLE_GW_LOG, g_fc.retry_round);
+                        }
+                        /* 全量重发上限检查: 防止因持续无应答节点导致无限循环 */
+                        g_fc.mcast_full_resend_count++;
+                        if (g_fc.mcast_full_resend_count > 3) {
+                            osal_printk("%s FC MCAST: give up after %d full resends (%d/%d done)\r\n",
+                                        BLE_GW_LOG, g_fc.mcast_full_resend_count,
+                                        g_img_cache.completed_count, g_img_cache.target_count);
+                            for (uint8_t fi = 0; fi < g_img_cache.target_count; fi++) {
+                                if (g_img_cache.target_done[fi] == 0) {
+                                    g_img_cache.target_done[fi] = 2; /* MCAST 失败, 等待单播回退 */
+                                    g_img_cache.completed_count++;
+                                    mcast_notify_progress(g_img_cache.target_addrs[fi], 0x02);
+                                }
+                            }
+                            g_fc.state = FC_IDLE;
+                            g_mesh_log_suppress = false;
+                            sle_uart_resume_scan();
+                            fc_stop_turbo_now();
+                            if (mcast_check_and_start_fallback()) {
+                                break;
+                            }
+                            if (g_img_cache.gw_epaper_pending && g_img_cache.total_bytes > 0) {
+                                g_img_cache.gw_epaper_pending = 0;
+                                epaper_trigger_mesh_image(g_img_cache.buf,
+                                                          IMG_GW_CACHE_SIZE,
+                                                          g_img_cache.img_width, g_img_cache.img_height,
+                                                          g_img_cache.img_mode, g_img_cache.total_bytes);
+                            }
+                            g_img_cache.active = 0;
+                            break;
                         }
                         /* 重置 FC 为全量重发: 从 seg=0 开始，使用保守参数 */
                         g_fc.seg_id = 0;
@@ -1758,11 +2065,12 @@ void ble_gateway_img_tick(void)
                         g_fc.noprogress_count = 0;
                         if (g_img_cache.is_multicast) mcast_reset_ack_tracking();
                         g_fc.window = 10;
-                        g_fc.delay_ms = 10;
-                        g_fc.start_delay = 500;
+                        g_fc.delay_ms = 20;   /* 组播重发用更保守的间隔 */
+                        g_fc.start_delay = 800; /* 5+ 跳网络 MCAST_START 传播需要更长时间 */
                         g_fc.state = FC_START_WAIT;
                         g_fc.state_tick = now;
-                        osal_printk("%s FC MCAST: full resend from seg=0\r\n", BLE_GW_LOG);
+                        osal_printk("%s FC MCAST: full resend from seg=0 (count=%d)\r\n",
+                                    BLE_GW_LOG, g_fc.mcast_full_resend_count);
                     }
                 }
             }
@@ -1778,8 +2086,22 @@ void ble_gateway_img_tick(void)
                     g_mesh_log_suppress = false;
                     sle_uart_resume_scan();
                     fc_stop_turbo_now();
+                    if (g_img_cache.unicast_fallback) {
+                        mcast_fallback_on_fc_done(0x02);
+                        break;
+                    }
                     g_img_cache.active = 0;
-                    if (g_wifi_fc_result == -1) g_wifi_fc_result = 1;  /* WiFi FC 失败 */
+                    /* BUG-FIX: 通知 APP 传输失败, 防止 APP 永久等待 RESULT */
+                    if (g_gw_connected && g_gw_notify_handle != 0) {
+                        uint8_t fail_frame[5] = { 0xAA, 0x86,
+                            (uint8_t)(g_img_cache.dst_addr >> 8),
+                            (uint8_t)(g_img_cache.dst_addr & 0xFF), 0x02 };
+                        gatts_ntf_ind_t ntf = { 0 };
+                        ntf.attr_handle = g_gw_notify_handle;
+                        ntf.value_len   = sizeof(fail_frame);
+                        ntf.value       = fail_frame;
+                        gatts_notify_indicate(g_gw_server_id, g_gw_conn_id, &ntf);
+                    }
                 } else {
                     g_fc.state = FC_SEND_END;
                     g_fc.state_tick = now;
@@ -1797,8 +2119,7 @@ void ble_gateway_img_tick(void)
             break;
         }
 
-        /* O3: 补包也采用批量发送
-         * F30: MCAST 模式限制 burst=1 */
+        /* O3: 补包也采用批量发送 */
         uint8_t retx_burst = g_img_cache.is_multicast ? 1 : FC_PKTS_PER_TICK;
         while (retx_burst > 0 && g_fc.miss_scan_pos < g_img_cache.fc_pkt_count) {
             if (mesh_transport_is_sle_busy()) break;
@@ -1838,23 +2159,11 @@ void ble_gateway_img_tick(void)
     mesh_transport_tx_unlock();
 }
 
-/**
- * @brief  处理目标节点返回的 CHECKPOINT_ACK (0x88)
- * @param  data      报文数据: [0x88, SEG_ID, RX_COUNT_HI, RX_COUNT_LO]
- * @param  len       报文长度
- * @param  src_addr  发送方 mesh 地址 (用于 MCAST ACK 去重)
- * @note   该函数实现了以下逻辑:
- *         1. 过滤过期 ACK (seg_id < 当前段)
- *         2. MCAST: 累积所有活跃目标的 ACK，按 src_addr 去重
- *         3. 单播: Fix B 检测无进展 ACK
- *         4. 设置 ack_arrived 标志，由 ble_gateway_img_tick() 在下次 tick 中处理
- */
+/** 处理目标节点返回的 CHECKPOINT_ACK (0x88) */
 static void fc_on_checkpoint_ack(uint16_t src_addr, const uint8_t *data, uint16_t len)
 {
     if (len < 4) return;
-    /* F21: 自发自收时 D=0 全量发送，ACK 可能在 FC_SENDING 状态到达
-     * (image_receiver 同步处理完所有数据后立即回 ACK，此时 FC 尚未转入 WAIT_CHKPT)
-     * 此时应接受 ACK 而非丢弃，否则会触发不必要的 CHKPT 超时 */
+    /* F21: 自发自收时 D=0 全量发送，ACK 可能在 FC_SENDING 状态到达 */
     if (g_fc.state == FC_SENDING && g_fc.transfer_hops == 0) {
         /* 自发自收: 将 ACK 暂存，切到 WAIT_CHKPT 后由 tick 函数处理 */
         uint8_t  seg_id   = data[1];
@@ -1876,15 +2185,78 @@ static void fc_on_checkpoint_ack(uint16_t src_addr, const uint8_t *data, uint16_
     osal_printk("%s FC CHKPT_ACK: seg=%d rx=%d/%d\r\n",
                 BLE_GW_LOG, seg_id, rx_count, g_img_cache.fc_pkt_count);
 
-    /* P21: rx_count == 0xFFFF 表示目标节点不在接收状态 (START 丢失)
-     * 组播模式: 某节点回 0xFFFF 只表示该节点未就绪，不能驱动 FC 前进
-     * (之前 0xFFFF 被 >= fc_pkt_count 误判为 "全部收齐" 导致过早发 END)
-     * 单播模式: 立即重发 START 并重置段 */
-    if (rx_count == 0xFFFF) {
+    /* P21: rx_count 哨兵值处理: */
+    if (rx_count >= 0xFFFE) {
         if (g_img_cache.is_multicast) {
-            osal_printk("%s FC CHKPT_ACK: MCAST node NOT_RECEIVING (0xFFFF), ignored\r\n",
-                        BLE_GW_LOG);
-            return;  /* 等待其他已就绪节点的 ACK 来驱动 FC */
+            for (uint8_t i = 0; i < g_img_cache.target_count; i++) {
+                if (g_img_cache.target_addrs[i] != src_addr) continue;
+                if (g_img_cache.target_done[i] == 0) {
+                    if (rx_count == 0xFFFE) {
+                        /* 0xFFFE: 节点已完成+冷却中 → 标记为成功 */
+                        g_img_cache.target_done[i] = 1;
+                        g_img_cache.completed_count++;
+                        osal_printk("%s FC MCAST: node 0x%04X DONE (cooldown ACK), "
+                                    "auto-complete (%d/%d)\r\n", BLE_GW_LOG, src_addr,
+                                    g_img_cache.completed_count, g_img_cache.target_count);
+                        mcast_notify_progress(src_addr, 0x00);  /* 通知 APP 该节点成功 */
+                    } else {
+                        /* 0xFFFF: 节点未参与 → 标记为失败 */
+                        g_img_cache.target_done[i] = 2;  /* 2 = not receiving */
+                        g_img_cache.completed_count++;
+                        osal_printk("%s FC MCAST: node 0x%04X NOT_RECEIVING, marked done "
+                                    "(%d/%d)\r\n", BLE_GW_LOG, src_addr,
+                                    g_img_cache.completed_count, g_img_cache.target_count);
+                        mcast_notify_progress(src_addr, 0x02);  /* 通知 APP 该节点失败 */
+                    }
+                    /* 立即更新当前段 quorum (不必等下次 reset) */
+                    if (g_fc.mcast_expected_acks > 0) {
+                        g_fc.mcast_expected_acks--;
+                        uint8_t exp = g_fc.mcast_expected_acks;
+                        if (exp == 0) {
+                            g_fc.mcast_quorum = 0;
+                        } else if (!g_fc.mcast_slow_detected) {
+                            g_fc.mcast_quorum = exp;
+                        } else {
+                            g_fc.mcast_quorum = (exp >= 2) ? (exp - 1) : 1;
+                        }
+                    }
+                } else if (g_img_cache.target_done[i] == 2 && rx_count == 0xFFFE) {
+                    /* O16: 节点曾被标记 NOT_RECEIVING (done=2), */
+                    g_img_cache.target_done[i] = 1;
+                    osal_printk("%s FC MCAST: node 0x%04X re-promoted DONE "
+                                "(was NOT_RX, now cooldown) (%d/%d)\r\n",
+                                BLE_GW_LOG, src_addr,
+                                g_img_cache.completed_count, g_img_cache.target_count);
+                    mcast_notify_progress(src_addr, 0x00);
+                    /* expected_acks 不含 done=2 节点, 无需更新 quorum */
+                }
+                break;
+            }
+            /* 检查是否所有目标已完成 */
+            if (g_img_cache.completed_count >= g_img_cache.target_count) {
+                osal_printk("%s FC MCAST: all targets done via ACK sentinel (%d/%d)\r\n",
+                            BLE_GW_LOG, g_img_cache.completed_count, g_img_cache.target_count);
+                if (g_fc.state != FC_IDLE) {
+                    g_fc.state = FC_IDLE;
+                    g_mesh_log_suppress = false;
+                    sle_uart_resume_scan();
+                    fc_stop_turbo_now();
+                }
+                if (mcast_check_and_start_fallback()) {
+                    return;
+                }
+                if (g_img_cache.gw_epaper_pending && g_img_cache.total_bytes > 0) {
+                    g_img_cache.gw_epaper_pending = 0;
+                    osal_printk("%s MCAST ALL DONE: triggering gateway self ePaper (%ux%u mode=%d)\r\n",
+                                BLE_GW_LOG, g_img_cache.img_width, g_img_cache.img_height,
+                                g_img_cache.img_mode);
+                    epaper_trigger_mesh_image(g_img_cache.buf,
+                                              IMG_GW_CACHE_SIZE,
+                                              g_img_cache.img_width, g_img_cache.img_height,
+                                              g_img_cache.img_mode, g_img_cache.total_bytes);
+                }
+            }
+            return;
         }
         osal_printk("%s FC P21: target NOT_RECEIVING, re-inject START to 0x%04X\r\n",
                     BLE_GW_LOG, g_img_cache.dst_addr);
@@ -1917,9 +2289,7 @@ static void fc_on_checkpoint_ack(uint16_t src_addr, const uint8_t *data, uint16_
         return;
     }
 
-    /* ═══ v3 MCAST: 累积所有活跃目标的 ACK，使用最慢节点的 rx_count ═══
-     * 旧逻辑: 首个 ACK 即驱动 FC 前进 → 远端节点跟不上 → 反复缺包重传 → 超时
-     * 新逻辑: 等待所有(或大多数)活跃目标响应后再前进，FC 速度适配最慢节点 */
+    /* ═══ v3 MCAST: 累积所有活跃目标的 ACK，使用最慢节点的 rx_count ═══ */
     if (g_img_cache.is_multicast) {
         /* 去重: 检查此 src_addr 是否已在当前 CHKPT 中计入 */
         bool dup = false;
@@ -1933,8 +2303,18 @@ static void fc_on_checkpoint_ack(uint16_t src_addr, const uint8_t *data, uint16_
         }
         if (g_fc.mcast_ack_count < MESH_MCAST_MAX_TARGETS) {
             g_fc.mcast_ack_sources[g_fc.mcast_ack_count] = src_addr;
+            g_fc.mcast_ack_count++;
+        } else {
+            /* 安全保护: 超出数组容量时不再自增, */
+            osal_printk("%s FC MCAST CHKPT_ACK: ack_count overflow, ignored\r\n", BLE_GW_LOG);
+            return;
         }
-        g_fc.mcast_ack_count++;
+        /* 安全钳位: rx_count 超过总包数过多时截断, 防止异常值污染 mcast_min_rx */
+        if (rx_count > g_img_cache.fc_pkt_count + 5) {
+            osal_printk("%s FC MCAST CHKPT_ACK: rx=%d > total+5, clamped\r\n",
+                        BLE_GW_LOG, rx_count);
+            rx_count = 0;  /* 视为该节点尚未收到任何数据 */
+        }
         if (rx_count < g_fc.mcast_min_rx) {
             g_fc.mcast_min_rx = rx_count;
         }
@@ -1943,21 +2323,26 @@ static void fc_on_checkpoint_ack(uint16_t src_addr, const uint8_t *data, uint16_
                     g_fc.mcast_ack_count, g_fc.mcast_expected_acks,
                     g_fc.mcast_quorum, g_fc.mcast_min_rx);
         /* 方案E: 达到 quorum 阈值即推进 FC (自适应: 严格/降级模式取决于 mcast_quorum) */
-        if (g_fc.mcast_quorum > 0 &&
-            g_fc.mcast_ack_count >= g_fc.mcast_quorum) {
+        bool quorum_met = (g_fc.mcast_quorum > 0 &&
+                           g_fc.mcast_ack_count >= g_fc.mcast_quorum);
+        bool all_data_received = (g_fc.mcast_ack_count > 0 &&
+                                  g_fc.mcast_min_rx >= g_img_cache.fc_pkt_count &&
+                                  g_fc.mcast_min_rx <= g_img_cache.fc_pkt_count + 5);
+        if (quorum_met || all_data_received) {
             g_fc.noprogress_count = 0;
             g_fc.ack_arrived  = 1;
             g_fc.ack_rx_count = g_fc.mcast_min_rx;
+            if (quorum_met) {
+                /* quorum 达成说明数据确实在传输，重置 retry_round */
+                g_fc.retry_round = 0;
+            }
         }
         return;  /* MCAST: 不走单播 ACK 逻辑 */
     }
 
     /* ═══ 单播 CHKPT_ACK 处理 (原有逻辑不变) ═══ */
 
-    /* F22: 若 rx_count 已等于总包数，说明目标已收齐全部数据，直接跳过无进展检测
-     * 修复: 之前 prev_rx == rx_count == total 时误判为 "无进展"，
-     * 导致已完成的传输反复重传数十秒
-     * 安全检查: rx_count 不能超过 fc_pkt_count 太多 (防止 0xFFFF 等异常值误触发) */
+    /* F22: 若 rx_count 已等于总包数，说明目标已收齐全部数据，直接跳过无进展检测 */
     if (rx_count >= g_img_cache.fc_pkt_count && rx_count <= g_img_cache.fc_pkt_count + 5) {
         g_fc.noprogress_count = 0;
         g_fc.ack_arrived  = 1;
@@ -1967,11 +2352,7 @@ static void fc_on_checkpoint_ack(uint16_t src_addr, const uint8_t *data, uint16_
         return;
     }
 
-    /* Fix B 增强: 检测无进展 ACK
-     * 如果 rx_count 未增加，说明数据包可能还在慢路径上
-     * (CHKPT 帧走了更快的路径先到达，数据还未到)。
-     * 使用 2 秒短超时快速重新轮询，而非被动等待长超时。
-     * 连续 3 次无进展 (共 ~6s) 后视为真实丢包，进入正常 AIMD 处理 */
+    /* Fix B 增强: 检测无进展 ACK */
     if (rx_count <= g_fc.prev_rx && g_fc.prev_rx > 0) {
         g_fc.noprogress_count++;
         osal_printk("%s FC CHKPT_ACK seg=%d: no progress #%d (rx=%d prev=%d)\r\n",
@@ -1991,14 +2372,7 @@ static void fc_on_checkpoint_ack(uint16_t src_addr, const uint8_t *data, uint16_
     g_fc.ack_rx_count = rx_count;
 }
 
-/**
- * @brief  处理目标节点返回的 MISSING 位图 (0x87)
- * @param  data  报文数据: [0x87, MISS_COUNT_HI, MISS_COUNT_LO, BITMAP[IMG_GW_BITMAP_BYTES]]
- * @param  len   报文长度
- * @note   网关复制位图到 g_fc.miss_bitmap，切换到 FC_RETRANSMIT 状态
- *         由 ble_gateway_img_tick() 扫描位图进行补发。
- *         超过 IMG_GW_MAX_RETRY 轮后放弃传输。
- */
+/** 处理目标节点返回的 MISSING 位图 (0x87) */
 static void fc_on_missing_bitmap(const uint8_t *data, uint16_t len)
 {
     if (len < 3 + IMG_GW_BITMAP_BYTES) {
@@ -2024,7 +2398,22 @@ static void fc_on_missing_bitmap(const uint8_t *data, uint16_t len)
         g_mesh_log_suppress = false;
         sle_uart_resume_scan();  /* P5: 传输失败，恢复 SLE 扫描 */
         fc_stop_turbo_now();     /* O2: 恢复正常连接间隔 (立即) */
+        if (g_img_cache.unicast_fallback) {
+            mcast_fallback_on_fc_done(0x02);
+            return;
+        }
         g_img_cache.active = 0;
+        /* BUG-FIX: 通知 APP 传输失败, 防止 APP 永久等待 RESULT */
+        if (g_gw_connected && g_gw_notify_handle != 0) {
+            uint8_t fail_frame[5] = { 0xAA, 0x86,
+                (uint8_t)(g_img_cache.dst_addr >> 8),
+                (uint8_t)(g_img_cache.dst_addr & 0xFF), 0x02 };
+            gatts_ntf_ind_t ntf = { 0 };
+            ntf.attr_handle = g_gw_notify_handle;
+            ntf.value_len   = sizeof(fail_frame);
+            ntf.value       = fail_frame;
+            gatts_notify_indicate(g_gw_server_id, g_gw_conn_id, &ntf);
+        }
         return;
     }
 
@@ -2034,27 +2423,9 @@ static void fc_on_missing_bitmap(const uint8_t *data, uint16_t len)
     g_fc.last_pkt_tick = osal_get_tick_ms();
 }
 
-/* ═══════════════════════════════════════════════════
- *  上行消息路由 (目标节点 → 网关 → APP)
- *  处理目标节点返回的图片传输响应帧，根据命令类型分别处理:
- *  - 流控相关命令 (0x88 CHKPT_ACK, 0x87 MISSING): 驱动流控状态机
- *  - 传输结果 (0x86 RESULT): 停止流控 + 恢复状态
- *  - 所有命令都会转发给 APP (除 0x88 用进度替代)
- * ═══════════════════════════════════════════════════ */
+/* ═══════════════════════════════════════════════════ */
 
-/**
- * @brief  处理目标节点的图片传输上行消息，并转发给手机 APP
- * @param  src_addr  消息来源节点的 Mesh 地址
- * @param  data      消息数据 (首字节为命令码)
- * @param  len       数据长度
- * @return 0=成功, -1=未连接, -2=参数无效, -3=Notify 发送失败
- *
- * @note   命令处理逻辑:
- *         0x88 CHKPT_ACK: 驱动流控 (fc_on_checkpoint_ack)，不转发给 APP，用 0x89 进度替代
- *         0x87 MISSING:   触发补包流程 (fc_on_missing_bitmap)，同时转发给 APP
- *         0x85 ACK:       v2.2 代理模式下静默忽略 (网关已代发ACK)，否则转发
- *         0x86 RESULT:    停止流控引擎，恢复扫描和连接间隔，转发给 APP
- */
+/** 处理目标节点的图片传输上行消息，并转发给手机 APP */
 int ble_gateway_send_image_response(uint16_t src_addr, const uint8_t *data, uint16_t len)
 {
     if (!g_gw_connected || g_gw_notify_handle == 0) return -1;
@@ -2062,13 +2433,7 @@ int ble_gateway_send_image_response(uint16_t src_addr, const uint8_t *data, uint
 
     uint8_t cmd = data[0];
 
-    /* ═══════════════════════════════════════════════════
-     *  v3: 组播模式下的上行消息处理
-     *  组播使用独立的响应路由逻辑：
-     *  - CHKPT_ACK: 接受任意目标节点的首个 ACK 驱动 FC
-     *  - MISSING: OR 合并所有目标的缺包位图
-     *  - RESULT: 逐节点跟踪完成状态，通过 0x8A 通知 APP
-     * ═══════════════════════════════════════════════════ */
+    /* ═══════════════════════════════════════════════════ */
     if (g_img_cache.is_multicast && g_img_cache.active) {
 
         /* ── 0x88 CHECKPOINT_ACK: 累积所有目标节点的 ACK，等待最慢节点 ── */
@@ -2112,17 +2477,24 @@ int ble_gateway_send_image_response(uint16_t src_addr, const uint8_t *data, uint
             uint8_t status = (len >= 2) ? data[1] : 0xFF;
             /* 查找目标并标记完成（去重：已标记的不再重复计数） */
             for (uint8_t i = 0; i < g_img_cache.target_count; i++) {
-                if (g_img_cache.target_addrs[i] == src_addr &&
-                    g_img_cache.target_done[i] == 0) {
+                if (g_img_cache.target_addrs[i] != src_addr) continue;
+                if (g_img_cache.target_done[i] == 0) {
                     g_img_cache.target_done[i] = (status == 0x00) ? 1 : 2;
                     g_img_cache.completed_count++;
                     osal_printk("%s MCAST RESULT from 0x%04X: status=%d (%d/%d done)\r\n",
                                 BLE_GW_LOG, src_addr, status,
                                 g_img_cache.completed_count, g_img_cache.target_count);
-                    /* 通知 APP 组播进度 */
                     mcast_notify_progress(src_addr, status);
-                    break;
+                } else if (g_img_cache.target_done[i] == 2 && status == 0x00) {
+                    /* O16: 节点曾被标记 NOT_RECEIVING/失败 (done=2), */
+                    g_img_cache.target_done[i] = 1;
+                    osal_printk("%s MCAST RESULT from 0x%04X: re-promoted DONE "
+                                "(was fail/NR) (%d/%d)\r\n",
+                                BLE_GW_LOG, src_addr,
+                                g_img_cache.completed_count, g_img_cache.target_count);
+                    mcast_notify_progress(src_addr, 0x00);
                 }
+                break;
             }
             /* 如果全部目标完成 → 停止 FC，清理状态 */
             if (g_img_cache.completed_count >= g_img_cache.target_count) {
@@ -2133,6 +2505,10 @@ int ble_gateway_send_image_response(uint16_t src_addr, const uint8_t *data, uint
                     g_mesh_log_suppress = false;
                     sle_uart_resume_scan();
                     fc_stop_turbo();
+                }
+                /* 尝试单播回退: 对失败节点 (done=2) 逐个重试 */
+                if (mcast_check_and_start_fallback()) {
+                    return 0;  /* fallback 激活，tick loop 接管 */
                 }
                 /* 网关自身墨水屏刷新: FC 已完成，不再竞争射频和 CPU 资源 */
                 if (g_img_cache.gw_epaper_pending && g_img_cache.total_bytes > 0) {
@@ -2153,17 +2529,12 @@ int ble_gateway_send_image_response(uint16_t src_addr, const uint8_t *data, uint
         return 0;  /* 组播模式下其他命令静默忽略 */
     }
 
-    /* ═══════════════════════════════════════════════════
-     *  F30: 传输完成后丢弃迟到的控制消息
-     *  防止 stale 0x88/0x87/0x85 泄露到手机显示为 [0x0000]AA-88-...
-     * ═══════════════════════════════════════════════════ */
-    if (!g_img_cache.active && (cmd == 0x88 || cmd == 0x87 || cmd == 0x85)) {
+    /* ═══════════════════════════════════════════════════ */
+    if (!g_img_cache.active && (cmd == 0x88 || cmd == 0x87 || cmd == 0x86 || cmd == 0x85)) {
         return 0;
     }
 
-    /* ═══════════════════════════════════════════════════
-     *  单播模式下的上行消息处理 (原有逻辑)
-     * ═══════════════════════════════════════════════════ */
+    /* ═══════════════════════════════════════════════════ */
 
     /* ── 0x88 CHECKPOINT_ACK: 流控处理 ── */
     if (cmd == 0x88 && g_img_cache.active &&
@@ -2184,8 +2555,7 @@ int ble_gateway_send_image_response(uint16_t src_addr, const uint8_t *data, uint
     if (cmd == 0x85 && g_img_cache.active &&
         g_img_cache.xfer_mode == 1 &&
         src_addr == g_img_cache.dst_addr) {
-        /* ACK代理模式: 目标以FAST模式运行, 不应产生0x85
-         * 但如果收到了, 静默忽略 (不转发给APP, 因为网关已发过本地ACK) */
+        /* ACK代理模式: 目标以FAST模式运行, 不应产生0x85 */
         osal_printk("%s IMG ACK from target ignored (proxy mode)\r\n", BLE_GW_LOG);
         return 0;
     }
@@ -2199,6 +2569,12 @@ int ble_gateway_send_image_response(uint16_t src_addr, const uint8_t *data, uint
                         BLE_GW_LOG, src_addr, g_img_cache.dst_addr);
             return 0;
         }
+        /* v4: RESULT 只在 FC_WAIT_RESULT 状态下有效。 */
+        if (g_fc.state != FC_IDLE && g_fc.state != FC_WAIT_RESULT) {
+            osal_printk("%s IMG RESULT from 0x%04X ignored (fc_state=%d, not WAIT_RESULT)\r\n",
+                        BLE_GW_LOG, src_addr, g_fc.state);
+            return 0;
+        }
         if (g_fc.state != FC_IDLE) {
             /* 首次收到 RESULT: 停止流控引擎，恢复所有临时状态 */
             osal_printk("%s IMG DONE: src=0x%04X status=%d fc_rounds=%d injected=%d\r\n",
@@ -2209,8 +2585,12 @@ int ble_gateway_send_image_response(uint16_t src_addr, const uint8_t *data, uint
             g_mesh_log_suppress = false;
             sle_uart_resume_scan();  /* P5: 传输完成，恢复 SLE 扫描 */
             fc_stop_turbo();         /* O2: 恢复正常连接间隔 */
+            if (g_img_cache.unicast_fallback) {
+                /* 单播回退模式: 更新当前目标状态，tick loop 接管下一个 */
+                mcast_fallback_on_fc_done(status);
+                return 0;  /* 不转发原始 RESULT，由 0x8A 进度帧替代 */
+            }
             g_img_cache.active = 0;
-            if (g_wifi_fc_result == -1) g_wifi_fc_result = (status == 0x00) ? 0 : 1;  /* WiFi FC 结果 */
         } else {
             /* F27: 重复 RESULT → 不转发给手机, 防止 APP 收到多次 "传输成功" */
             osal_printk("%s IMG DONE dup ignored (already IDLE)\r\n", BLE_GW_LOG);
@@ -2247,22 +2627,9 @@ int ble_gateway_send_image_response(uint16_t src_addr, const uint8_t *data, uint
     return 0;
 }
 
-/* ════════════════════════════════════════════════════════════
- *  v2.2: ACK 代理模块 —— 网关本地快速回 ACK 给 APP
- *
- *  APP 以为目标节点确认了，实际是网关本地快速回复。
- *  数据缓存在网关，END 帧后用流控引擎统一发送到目标节点。
- *  效果: 消除逐包 BLE→Mesh RTT 累积，2跳场景从 ~50s 降至 ~10s。
- *
- *  模拟 ACK 帧格式 (与目标节点真实 ACK 完全一致):
- *    AA 85 DST_ADDR(2) STATUS(1) SEQ_HI SEQ_LO
- * ════════════════════════════════════════════════════════════ */
+/* ════════════════════════════════════════════════════════════ */
 
-/**
- * @brief  发送本地代理 ACK 给手机 APP (v2.2 ACK 代理模式)
- * @param  seq  当前确认的包序号
- * @note   始终返回成功 (IMG_ACK_OK)，APP 自然循环发送直到最后一包
- */
+/** 发送本地代理 ACK 给手机 APP (v2.2 ACK 代理模式) */
 static void gw_send_local_ack(uint16_t seq)
 {
     if (!g_gw_connected || g_gw_notify_handle == 0) return;
@@ -2283,23 +2650,9 @@ static void gw_send_local_ack(uint16_t seq)
     gatts_notify_indicate(g_gw_server_id, g_gw_conn_id, &param);
 }
 
-/* ═══════════════════════════════════════════════════
- *  BLE 写入回调: APP → 网关
- *  处理手机 APP 通过 BLE Write 发送的所有命令，包括:
- *  - 0x03: 拓扑查询
- *  - 0x04-0x07: 图片传输 (START/DATA/END/CANCEL)
- *  - 0x01-0x02: 常规 Mesh 命令转发
- * ═══════════════════════════════════════════════════ */
+/* ═══════════════════════════════════════════════════ */
 
-/**
- * @brief  BLE GATT 写入请求回调 —— 处理手机 APP 发送的所有命令
- * @param  server_id  GATT Server ID
- * @param  conn_id    BLE 连接 ID
- * @param  write_cb   写入请求参数 (包含数据和长度)
- * @param  status     写入状态
- * @note   所有 APP 下行命令都以 0xAA 开头，第二字节为命令码。
- *         图片命令 (0x04-0x07) 格式: AA CMD DST_ADDR(2) PAYLOAD...
- */
+/** BLE GATT 写入请求回调 —— 处理手机 APP 发送的所有命令 */
 static void gw_write_req_cbk(uint8_t server_id, uint16_t conn_id,
                                gatts_req_write_cb_t *write_cb, errcode_t status)
 {
@@ -2312,19 +2665,37 @@ static void gw_write_req_cbk(uint8_t server_id, uint16_t conn_id,
     if (cmd == 0x03) {
         gw_handle_topology_query();
 
+    } else if (cmd == 0x31) {
+        if (ble_gateway_fc_is_active() || image_receiver_is_active()) {
+            osal_printk("%s global rebuild reject: fc=%d img=%d\r\n",
+                        BLE_GW_LOG,
+                        ble_gateway_fc_is_active() ? 1 : 0,
+                        image_receiver_is_active() ? 1 : 0);
+            return;
+        }
+
+        uint8_t phase_sec = MESH_GLOBAL_REBUILD_PHASE_SEC;
+        if (write_cb->length >= 3 && write_cb->value[2] >= 1 &&
+            write_cb->value[2] <= MESH_GLOBAL_REBUILD_MAX_PHASE_SEC) {
+            phase_sec = write_cb->value[2];
+        }
+
+        g_global_rebuild.requested = 1;
+        g_global_rebuild.active = 0;
+        g_global_rebuild.state = GW_REBUILD_IDLE;
+        g_global_rebuild.current_target = MESH_ADDR_UNASSIGNED;
+        g_global_rebuild.current_candidate_parent = MESH_ADDR_UNASSIGNED;
+        g_global_rebuild.current_target_hop = 0xFF;
+        g_global_rebuild.current_candidate_hop = 0xFF;
+        g_global_rebuild.wait_deadline_ms = 0;
+        g_global_rebuild.processed_count = 0;
+        g_global_rebuild.phase_window_sec = phase_sec;
+        osal_printk("%s global rebuild requested: phase_window=%us\r\n",
+                    BLE_GW_LOG, g_global_rebuild.phase_window_sec);
+        gw_handle_topology_query();
+
     } else if (cmd == 0x0A) {
-        /* ═══════════════════════════════════════════════════
-         *  v3: 组播图片传输开始命令 (CMD_IMG_MCAST_START = 0x0A)
-         *
-         *  BLE 帧格式:
-         *    AA 0A N(1) ADDR1(2)...ADDRn(2) TOTAL(2) PKT(2) W(2) H(2) MODE(1) [XFER(1)]
-         *
-         *  处理流程:
-         *    1. 解析 N 和目标地址列表
-         *    2. 初始化 g_img_cache + 组播字段
-         *    3. 构造 Mesh MCAST_START 帧 (含目标列表) 并广播
-         *    4. APP 随后继续发 IMG_DATA (0x05) + IMG_END (0x06)，格式不变
-         * ═══════════════════════════════════════════════════ */
+        /* ═══════════════════════════════════════════════════ */
         if (write_cb->length < 5) return;  /* 至少: AA(1)+CMD(1)+N(1)+ADDR(2) */
 
         uint8_t n_targets = write_cb->value[2];
@@ -2378,9 +2749,9 @@ static void gw_write_req_cbk(uint8_t server_id, uint16_t conn_id,
                     BLE_GW_LOG, n_targets, g_img_cache.total_bytes,
                     g_img_cache.pkt_count, g_img_cache.fc_pkt_count);
 
-        /* 构造 Mesh MCAST_START 帧并广播:
-         * [0x0A, N, ADDR1(2)...ADDRn(2), TOTAL(2), PKT(2), W(2), H(2), MODE, XFER]
-         * PKT 用 FC 大包数覆盖 (与单播 START 一致) */
+        /* 构造 Mesh MCAST_START 帧并广播: */
+        static uint8_t s_mcast_session_id = 0;
+        s_mcast_session_id++;  /* 每次新 MCAST 传输递增 */
         uint8_t mesh_buf[80];
         uint16_t mpos = 0;
         mesh_buf[mpos++] = 0x0A;  /* IMG_CMD_MCAST_START */
@@ -2403,6 +2774,11 @@ static void gw_write_req_cbk(uint8_t server_id, uint16_t conn_id,
         }
         mpos += meta_len;
 
+        /* 追加 session_id 到帧尾 (1 字节, 新传输递增, F23 重发不变) */
+        if (mpos < sizeof(mesh_buf)) {
+            mesh_buf[mpos++] = s_mcast_session_id;
+        }
+
         /* F23: 保存 MCAST_START 帧，用于后续重播给迟到节点 */
         (void)memcpy_s(g_img_cache.mcast_start_frame, sizeof(g_img_cache.mcast_start_frame),
                        mesh_buf, mpos);
@@ -2410,9 +2786,10 @@ static void gw_write_req_cbk(uint8_t server_id, uint16_t conn_id,
 
         /* 广播到全网，所有目标节点将检查自己是否在列表中 */
         mesh_broadcast(mesh_buf, mpos);
+        osal_msleep(50);
+        mesh_broadcast(mesh_buf, mpos);
 
-        /* 网关自身若在目标列表中，直接标记完成 (网关既是发送方也是接收方，
-         * 数据已在 g_img_cache.buf 中，无需等待自己给自己发 RESULT) */
+        /* 网关自身若在目标列表中，直接标记完成 (网关既是发送方也是接收方， */
         for (uint8_t i = 0; i < n_targets; i++) {
             if (g_img_cache.target_addrs[i] == g_mesh_node_addr) {
                 g_img_cache.target_done[i] = 1;  /* 成功 */
@@ -2431,9 +2808,7 @@ static void gw_write_req_cbk(uint8_t server_id, uint16_t conn_id,
         uint16_t dst = ((uint16_t)write_cb->value[2] << 8) | write_cb->value[3];
         uint16_t rest_len = write_cb->length - 4;
 
-        /* 构造 Mesh 负载: [CMD(1)] + [REST_DATA(N)]
-         * mesh_buf 仅用于 START/CANCEL 等短命令注入，DATA 直接从 write_cb 缓存。
-         * copy_len 限制拷入 mesh_buf 的字节数，rest_len 保持原值供 DATA 边界检查 */
+        /* 构造 Mesh 负载: [CMD(1)] + [REST_DATA(N)] */
         uint8_t mesh_buf[20];
         mesh_buf[0] = cmd;
         uint16_t copy_len = (rest_len > sizeof(mesh_buf) - 1) ?
@@ -2455,13 +2830,7 @@ static void gw_write_req_cbk(uint8_t server_id, uint16_t conn_id,
             }
             /* O4: 计算 FC 大包分包数 (大包负载 vs APP 原始 200B 小包) */
             g_img_cache.fc_pkt_count = (g_img_cache.total_bytes + IMG_FC_PKT_PAYLOAD - 1) / IMG_FC_PKT_PAYLOAD;
-            /* v2.1: 解析传输模式 (xfer_mode)
-             * APP 帧的 IMG_START 完整格式:
-             *   [AA] [04] [DST_HI DST_LO] [TOTAL_HI TOTAL_LO] [PKT_HI PKT_LO]
-             *   [W_HI W_LO] [H_HI H_LO] [MODE] [XFER]
-             * rest 从 value[4] 开始, xfer 在 rest[9] = value[13]
-             * 当 rest_len >= 10 时才包含 xfer_mode 字段
-             * xfer_mode: 0=FAST(默认), 1=ACK代理模式 */
+            /* v2.1: 解析传输模式 (xfer_mode) */
             if (rest_len >= 10) {
                 g_img_cache.xfer_mode = write_cb->value[13];
             } else {
@@ -2482,11 +2851,7 @@ static void gw_write_req_cbk(uint8_t server_id, uint16_t conn_id,
                         g_img_cache.pkt_count, g_img_cache.fc_pkt_count,
                         g_img_cache.xfer_mode ? "ACK" : "FAST");
 
-            /* v2.2: ACK代理模式 —— 告诉目标节点使用 FAST 模式接收
-             * (网关代理ACK给APP，Mesh层走流控引擎)
-             * mesh_buf 字节位置:
-             * [0x04, TOTAL(2), PKT(2), W(2), H(2), MODE(1), XFER(1)]
-             *  [0]   [1-2]     [3-4]   [5-6] [7-8] [9]      [10]     */
+            /* v2.2: ACK代理模式 —— 告诉目标节点使用 FAST 模式接收 */
             if (g_img_cache.xfer_mode == 1 && mesh_len >= 11) {
                 mesh_buf[10] = 0x00;  /* IMG_XFER_FAST: 目标节点以 FAST 模式接收 (无逐包ACK) */
                 osal_printk("%s IMG START: ACK-proxy mode, target will use FAST\r\n", BLE_GW_LOG);
@@ -2532,8 +2897,7 @@ static void gw_write_req_cbk(uint8_t server_id, uint16_t conn_id,
             }
 
             if (g_img_cache.xfer_mode == 1) {
-                /* v2.2: ACK代理模式 —— 数据已全部缓存，启动流控引擎
-                 * 目标节点以 FAST 模式接收，与 FAST 模式相同的流控路径 */
+                /* v2.2: ACK代理模式 —— 数据已全部缓存，启动流控引擎 */
                 osal_printk("%s IMG END: ACK-proxy mode, cached %d pkts → starting flow control\r\n",
                             BLE_GW_LOG, g_img_cache.pkt_count);
                 fc_start();
@@ -2546,10 +2910,7 @@ static void gw_write_req_cbk(uint8_t server_id, uint16_t conn_id,
                 /* 不注入 END —— 流控完成后再发 END 帧到目标 */
             }
 
-            /* 网关自身在 MCAST 目标列表中时，标记墨水屏刷新挂起。
-             * 注意: 不在此处立即触发 ePaper，因为 ePaper 任务优先级(17)高于 Mesh 任务(28)，
-             * JPEG 解码会抢占 FC 引擎数秒钟，导致 CHKPT 超时和 SLE 缓冲区溢出。
-             * 延迟到 MCAST ALL DONE 时触发，FC 已完成，不再竞争资源。 */
+            /* 网关自身在 MCAST 目标列表中时，标记墨水屏刷新挂起。 */
             if (g_img_cache.is_multicast && is_mcast_target(g_mesh_node_addr)) {
                 g_img_cache.gw_epaper_pending = 1;
                 osal_printk("%s MCAST: gateway self ePaper DEFERRED until ALL DONE\r\n",
@@ -2567,8 +2928,7 @@ static void gw_write_req_cbk(uint8_t server_id, uint16_t conn_id,
             mesh_gateway_inject(dst, mesh_buf, mesh_len);
         }
 
-        /* 日志输出: APP 上传阶段每 20 包打印一次摘要，减少串口占用
-         * 串口大量输出会阻塞 UART TX，影响 SLE 调度时序 */
+        /* 日志输出: APP 上传阶段每 20 包打印一次摘要，减少串口占用 */
         if (cmd == 0x05) {
             uint16_t seq = (rest_len >= 2) ?
                 ((uint16_t)write_cb->value[4] << 8 | write_cb->value[5]) : 0;
@@ -2600,34 +2960,16 @@ static void gw_write_req_cbk(uint8_t server_id, uint16_t conn_id,
     (void)server_id; (void)conn_id; (void)status;
 }
 
-/* ===========================================================================
- * 其他 GATT / GAP 回调
- * ---------------------------------------------------------------------------
- * 包含: 读请求(空实现)、MTU 协商、广播状态、连接/断连、配对结果。
- * =========================================================================== */
+/* 其他 GATT / GAP 回调 */
 
-/**
- * @brief 读请求回调 (空实现)
- *
- * 当前未注册可读特征, 不会触发。留作将来扩展。
- */
+/** 读请求回调 (空实现) */
 static void gw_read_req_cbk(uint8_t server_id, uint16_t conn_id,
                               gatts_req_read_cb_t *read_cb, errcode_t status)
 {
     (void)server_id; (void)conn_id; (void)read_cb; (void)status;
 }
 
-/**
- * @brief MTU 协商完成回调
- *
- * BLE 连接后由 Gateway 主动请求 MTU=247, 协商结果在此回调中更新。
- * g_gw_mtu 影响 ble_gateway_send_to_phone() 的最大 Notify 负载大小。
- *
- * @param server_id  GATT 服务器 ID
- * @param conn_id    连接句柄
- * @param mtu_size   协商后的 MTU 大小 (字节)
- * @param status     协商结果, 0=成功
- */
+/** MTU 协商完成回调 */
 static void gw_mtu_changed_cbk(uint8_t server_id, uint16_t conn_id,
                                  uint16_t mtu_size, errcode_t status)
 {
@@ -2648,23 +2990,7 @@ static void gw_adv_disable_cbk(uint8_t adv_id, adv_status_t status)
     osal_printk("%s adv disable adv_id=%d status=%d\r\n", BLE_GW_LOG, adv_id, status);
 }
 
-/**
- * @brief BLE 连接状态变化回调
- *
- * 处理两种关键事件:
- * 1. 连接 (GAP_BLE_STATE_CONNECTED):
- *    - 记录 conn_id, 标记已连接
- *    - 主动发起 MTU 协商 (247B)
- * 2. 断连 (GAP_BLE_STATE_DISCONNECTED):
- *    - 中止流控引擎, 恢复扫描与连接间隔
- *    - 清除图片缓存, 重启广播等待下一次连接
- *
- * @param conn_id      连接句柄
- * @param addr         对端设备地址
- * @param conn_state   新的连接状态 (连接 / 断连)
- * @param pair_state   配对状态 (此处未使用)
- * @param disc_reason  断连原因码 (此处未使用)
- */
+/** BLE 连接状态变化回调 */
 static void gw_conn_state_change_cbk(uint16_t conn_id, bd_addr_t *addr,
                                       gap_ble_conn_state_t conn_state,
                                       gap_ble_pair_state_t pair_state,
@@ -2722,116 +3048,7 @@ static void gw_pair_result_cbk(uint16_t conn_id, const bd_addr_t *addr, errcode_
     (void)conn_id; (void)addr; (void)status;
 }
 
-/* ===========================================================================
- *  WiFi 支持 API 实现
- * =========================================================================== */
-
-void ble_gateway_start_wifi_topo(void)
-{
-    /* 复用与 BLE 路径相同的初始化逻辑 */
-    if (g_topo_collect.active) return;
-    g_topo_collect.count = 0;
-
-    /* 预填充直连邻居（hops=1）*/
-    uint16_t nbr_addrs[16];
-    uint8_t nbr_count = mesh_transport_get_all_neighbor_addrs(nbr_addrs, 16);
-    for (uint8_t i = 0; i < nbr_count; i++) topo_collect_add(nbr_addrs[i], 1);
-
-    /* 预填充路由表 */
-    uint16_t rt_addrs[32];
-    uint8_t  rt_hops[32];
-    uint8_t  rt_count = mesh_route_get_all_destinations(rt_addrs, rt_hops, 32);
-    for (uint8_t i = 0; i < rt_count; i++) topo_collect_add(rt_addrs[i], rt_hops[i]);
-
-    /* F17 格式 TOPO_REQ: [0xFE, 0x01, GW_HI, GW_LO] — 节点单播回复网关 */
-    uint16_t self_addr = mesh_get_my_addr();
-    uint8_t topo_req[4] = { TOPO_MAGIC, TOPO_REQ_CMD,
-                            (uint8_t)(self_addr >> 8), (uint8_t)(self_addr & 0xFF) };
-    mesh_broadcast(topo_req, sizeof(topo_req));
-
-    g_topo_collect.active     = 1;
-    g_topo_collect.start_time = osal_get_tick_ms();
-    g_topo_collect.last_resp_tick = 0;
-    g_topo_collect.resp_count = 0;
-    g_topo_collect.retry_done = 0;
-    osal_printk("%s WiFi TOPO started, pre-nbr=%d rt=%d\r\n",
-                BLE_GW_LOG, nbr_count, rt_count);
-}
-
-uint8_t ble_gateway_read_wifi_topo(uint16_t *addrs, uint8_t *hops, uint8_t max)
-{
-    g_topo_collect.active = 0;
-    uint8_t count = (g_topo_collect.count < max) ? g_topo_collect.count : max;
-    for (uint8_t i = 0; i < count; i++) {
-        addrs[i] = g_topo_collect.nodes[i];
-        hops[i]  = g_topo_collect.hops[i];
-    }
-    return count;
-}
-
-uint8_t *ble_gateway_get_wifi_img_buf(void)
-{
-    return g_img_cache.buf;
-}
-
-uint32_t ble_gateway_wifi_img_buf_size(void)
-{
-    return (uint32_t)IMG_GW_CACHE_SIZE;
-}
-
-int ble_gateway_wifi_setup_fc(uint16_t dst_addr, uint32_t data_size,
-                               uint16_t w, uint16_t h, uint8_t mode)
-{
-    if (g_fc.state != FC_IDLE) return -1;
-    if (g_img_cache.active)   return -2;
-    if (data_size > IMG_GW_CACHE_SIZE) return -3;
-
-    /* 初始化缓存元数据（图片数据已由调用方写入 g_img_cache.buf，不清 buf）*/
-    (void)memset_s(&g_img_cache, sizeof(g_img_cache),
-                   0, sizeof(g_img_cache) - sizeof(g_img_cache.buf));
-    g_img_cache.dst_addr     = dst_addr;
-    g_img_cache.total_bytes  = (uint16_t)data_size;
-    g_img_cache.fc_pkt_count = (uint16_t)((data_size + IMG_FC_PKT_PAYLOAD - 1) / IMG_FC_PKT_PAYLOAD);
-    g_img_cache.pkt_count    = g_img_cache.fc_pkt_count;
-    g_img_cache.xfer_mode    = 0;   /* FAST 模式 */
-    g_img_cache.active       = 1;
-
-    /* 构造 start_payload: [TOTAL(2) PKT(2) W(2) H(2) MODE(1) XFER(1)] */
-    g_img_cache.start_payload[0] = (uint8_t)(data_size >> 8);
-    g_img_cache.start_payload[1] = (uint8_t)(data_size & 0xFF);
-    g_img_cache.start_payload[2] = (uint8_t)(g_img_cache.fc_pkt_count >> 8);
-    g_img_cache.start_payload[3] = (uint8_t)(g_img_cache.fc_pkt_count & 0xFF);
-    g_img_cache.start_payload[4] = (uint8_t)(w >> 8);
-    g_img_cache.start_payload[5] = (uint8_t)(w & 0xFF);
-    g_img_cache.start_payload[6] = (uint8_t)(h >> 8);
-    g_img_cache.start_payload[7] = (uint8_t)(h & 0xFF);
-    g_img_cache.start_payload[8] = mode;
-    g_img_cache.start_payload[9] = 0x00;  /* XFER=FAST */
-    g_img_cache.start_len = 10;
-
-    g_wifi_fc_result  = -1;
-    g_wifi_fc_pending = true;  /* 通知主循环 tick 启动 FC */
-    osal_printk("%s WiFi FC setup: dst=0x%04X size=%lu W=%d H=%d mode=%d pkts=%d\r\n",
-                BLE_GW_LOG, dst_addr, (unsigned long)data_size, w, h, mode,
-                g_img_cache.fc_pkt_count);
-    return 0;
-}
-
-int8_t ble_gateway_wifi_get_fc_result(void) { return g_wifi_fc_result; }
-
-/* ===========================================================================
- * BLE 网关初始化
- * ---------------------------------------------------------------------------
- * 完整初始化序列:
- *   1. 生成设备名称  sle_gw_XXXX (基于 Mesh 地址)
- *   2. 注册 GAP 回调 (广播、连接、配对)
- *   3. 注册 GATTS 回调 (Service/Char/Desc 添加、读写请求、MTU)
- *   4. 使能 BLE 协议栈
- *   5. 设置 BLE MAC 地址 (CC:BB:AA:00:低:高, 基于 Mesh 地址)
- *   6. 注册 GATT Server → 添加 Service (UUID 0xFFE0)
- *      后续通过回调链自动添加 TX/RX 特征值和描述符
- * 调用时机: 系统启动后、SLE Mesh 初始化完成后
- * =========================================================================== */
+/* BLE 网关初始化 */
 void ble_gateway_init(void)
 {
     errcode_t ret;
@@ -2885,8 +3102,7 @@ void ble_gateway_init(void)
     gap_ble_set_local_name(g_gw_adv_name, g_gw_adv_name_len);
     gap_ble_set_local_addr(&ble_addr);
 
-    /* Step 6: 注册 GATT Server 并添加服务 (UUID 0xFFE0)
-     * 服务添加后会触发 gw_service_add_cbk → 自动添加 TX/RX 特征值 */
+    /* Step 6: 注册 GATT Server 并添加服务 (UUID 0xFFE0) */
     bt_uuid_t app_uuid = { 0 };
     app_uuid.uuid_len = sizeof(g_gw_app_uuid);
     (void)memcpy_s(app_uuid.uuid, app_uuid.uuid_len, g_gw_app_uuid, sizeof(g_gw_app_uuid));
@@ -2900,14 +3116,7 @@ void ble_gateway_init(void)
     (void)ret;
 }
 
-/* ===========================================================================
- * 数据接口 (供外部模块调用)
- * ---------------------------------------------------------------------------
- * ble_gateway_is_connected()    - 查询 BLE 是否已连接手机
- * ble_gateway_needs_reconnect() - 查询断连后是否需要重连通知
- * ble_gateway_clear_reconnect() - 清除重连标记
- * ble_gateway_send_to_phone()   - 向手机发送 Mesh 上报数据
- * =========================================================================== */
+/* 数据接口 (供外部模块调用) */
 
 /** @brief 查询 BLE 连接状态 */
 bool ble_gateway_is_connected(void) { return g_gw_connected != 0; }
@@ -2916,25 +3125,7 @@ bool ble_gateway_needs_reconnect(void) { return g_gw_needs_reconnect != 0; }
 /** @brief 清除重连标记 */
 void ble_gateway_clear_reconnect(void) { g_gw_needs_reconnect = 0; }
 
-/**
- * @brief 向手机发送 Mesh 上报数据
- *
- * 将 Mesh 节点上报的数据封装为统一帧格式通过 BLE Notify 发送给手机 APP。
- *
- * 帧格式: [0xAA][CMD=0x81][SRC_HI][SRC_LO][LEN][PAYLOAD...]
- *  - 0xAA:     帧头标识
- *  - 0x81:     上行数据命令码 (MESH_TO_PHONE)
- *  - SRC:      源节点 Mesh 地址 (大端)
- *  - LEN:      有效载荷长度
- *  - PAYLOAD:  原始数据内容
- *
- * @param src_addr 源节点 Mesh 地址
- * @param data     待发送的有效载荷
- * @param len      有效载荷长度 (字节)
- * @return  0: 成功, -1: 未连接或句柄无效, -3: Notify 发送失败
- *
- * @note 自动按 MTU 裁剪: 最大负载 = MTU - 3(ATT头) - 5(帧头)
- */
+/** 向手机发送 Mesh 上报数据 */
 int ble_gateway_send_to_phone(uint16_t src_addr, const uint8_t *data, uint16_t len)
 {
     if (!g_gw_connected || g_gw_notify_handle == 0) return -1;

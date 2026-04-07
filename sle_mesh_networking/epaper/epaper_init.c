@@ -14,7 +14,7 @@
 
 #define SPI_WAIT_CYCLES 0x10
 
-#define SPI_TASK_STACK_SIZE 0x1000  /* 4KB: waterline=0x498(1.2KB), 4KB 留 3x 余量。释放 4KB 堆给 WiFi+BT OAL */
+#define SPI_TASK_STACK_SIZE 0x1000  /* 4KB: waterline=0x498(1.2KB), 4KB 留 3x 余量。 */
 #define SPI_TASK_DURATION_MS 1000
 #define SPI_TASK_PRIO (osPriority_t)(17)
 
@@ -98,9 +98,7 @@ static void *epaper_init_task(const char *arg) {
 
     Sample_Enter();
 
-    /* 首次上电：仅初始化+休眠，跳过清屏以加速启动
-     * 清屏(EPD_Clear)在 7.3" 屏上需 15-30 秒，严重延迟 BLE 可用时间。
-     * 后续收到图片时会执行 EPD_Init + 显示，届时自动刷新整屏。 */
+    /* 首次上电：仅初始化+休眠，跳过清屏以加速启动 */
     EPD_Init();
     EPD_sleep();
 
@@ -118,14 +116,11 @@ static void *epaper_init_task(const char *arg) {
                        width, height, mode, data_size);
                 EPD_Init();
                 if (mode == IMG_MODE_JPEG) {
-                    /* 流式解码: JPEG → 抖动 → 直接 SPI 输出, scratch 复用缓冲区末尾，零堆分配
-                     * buf_sz 由调用方传入实际缓冲区大小，避免 gateway cache (50KB) 被
-                     * 当作 image_receiver buf (96KB) 计算 scratch 导致越界 */
+                    /* 流式解码: JPEG → 抖动 → 直接 SPI 输出, scratch 复用缓冲区末尾，零堆分配 */
                     uint32_t scratch_avail = (data_size < buf_sz) ?
                         (buf_sz - data_size) : 0;
                     const uint8_t *decode_buf = buf;
-                    /* 若原缓冲区 scratch 不足 (如 gateway 50KB cache)，
-                     * 拷贝数据到 image_receiver 的 96KB 缓冲区再解码 */
+                    /* 若原缓冲区 scratch 不足 (如 gateway 50KB cache)， */
                     if (scratch_avail < JPEG_SCRATCH_SIZE &&
                         data_size <= IMG_RX_BUF_SIZE - JPEG_SCRATCH_SIZE) {
                         uint8_t *rx_buf = image_receiver_get_buffer_writable();

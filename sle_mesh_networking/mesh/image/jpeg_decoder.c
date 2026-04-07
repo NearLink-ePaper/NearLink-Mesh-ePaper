@@ -1,19 +1,4 @@
-/**
- * @file  jpeg_decoder.c
- * @brief JPEG 流式解码 + Floyd-Steinberg 6色抖动 → 直接输出到 ePaper SPI
- *
- * @details
- *   PC 端预先将图像旋转为横屏 (landscape, 800×480), 设备端:
- *     - TJpgDec 逐 MCU 输出 RGB 像素到"行条带缓冲区"
- *     - 每攒满一个 MCU 行立即执行 Floyd-Steinberg 抖动
- *     - 抖动结果通过 EPD_SendData() 直接发送到 ePaper SPI
- *     - 无需 192KB 4bpp 中间缓冲区, 无需旋转
- *
- *   峰值动态内存 (~52KB for 800px wide):
- *     - TJpgDec 工作池: 4KB
- *     - MCU 行条带 RGB: width × 16 × 3 ≈ 38KB
- *     - 误差缓冲: 2 × width × 3 × 2 ≈ 10KB
- */
+/** JPEG 流式解码 + Floyd-Steinberg 6色抖动 → 直接输出到 ePaper SPI */
 
 #include "jpeg_decoder.h"
 #include "tjpgd.h"
@@ -92,11 +77,7 @@ static uint8_t find_nearest_epd(int r, int g, int b)
     return best_idx;
 }
 
-/**
- * 对指定行做 Floyd-Steinberg 抖动, 4bpp 结果直接发送到 ePaper SPI
- * @param strip_local_y  该行在条带缓冲中的局部行号
- * @param abs_y          该行在整幅图像中的绝对 Y 坐标
- */
+/** 对指定行做 Floyd-Steinberg 抖动, 4bpp 结果直接发送到 ePaper SPI */
 static void dither_one_row(uint16_t strip_local_y, uint16_t abs_y)
 {
     uint16_t w = s_dctx.img_w;
@@ -228,12 +209,7 @@ static int jpeg_output_cb(JDEC *jd, void *bitmap, JRECT *rect)
 }
 
 /* ── 公共 API ─────────────────────────────────────────── */
-/* scratch 布局 (最大 800×16 JPEG):
- *   [0,          4096)           TJpgDec 工作池
- *   [4096,       4096+strip_bytes) MCU 行条带 RGB (运行时确定)
- *   [4096+strip, ...+err_bytes)   err_cur
- *   [...,        ...+err_bytes)   err_nxt
- * 调用方提供的 scratch 必须 >= JPEG_SCRATCH_SIZE (52096 字节) */
+/* scratch 布局 (最大 800×16 JPEG): */
 bool jpeg_decode_stream_epd(const uint8_t *jpeg_data, uint32_t jpeg_size,
                              uint8_t *scratch, uint32_t scratch_size)
 {
